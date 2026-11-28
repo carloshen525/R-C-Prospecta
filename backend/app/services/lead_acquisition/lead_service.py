@@ -3,7 +3,6 @@ import time
 from typing import Optional, List, Dict, Any, Tuple
 from sqlalchemy.orm import Session
 from app.models.lead import Lead
-from app.models.campaign_lead import CampaignLead
 from app.models.campaign import Campaign
 from app.models.suppression_list import SuppressionList
 from app.models.extraction_job import ExtractionJob
@@ -12,6 +11,7 @@ from app.config import settings
 from app.services.lead_acquisition.nominatim_adapter import NominatimAdapter
 from app.services.lead_acquisition.google_places_adapter import GooglePlacesAdapter
 from app.services.lead_acquisition.google_maps_scraper_adapter import GoogleMapsScraperAdapter
+from app.services.utils.campaign_association import add_campaign_lead_safe
 from app.core.logging import logger
 
 def normalize_phone_e164(raw_phone: Optional[str], default_country_code: str = "55") -> Optional[str]:
@@ -267,7 +267,7 @@ class LeadAcquisitionService:
     ) -> Dict[str, Any]:
         """
         Importa seletivamente os leads aprovados pelo usuário para a base oficial
-        de leads e vincula à campanha escolhida.
+        de leads e vincula à campanha escolhida, com garantia de deduplicação e idempotência.
         """
         job = self.db.query(ExtractionJob).filter(ExtractionJob.id == job_id).first()
         if not job:
@@ -276,97 +276,103 @@ class LeadAcquisitionService:
         items = list(job.extracted_items or [])
         target_campaign_id = campaign_id if campaign_id is not None else job.campaign_id
 
-        imported_now = 0
-        duplicate_count = 0
-
-        for idx in selected_indices:
-            if idx < 0 or idx >= len(items):
-                continue
-            item = items[idx]
-
-            company_name = item.get("company_name", "").strip()
-            norm_phone = item.get("phone")
-            raw_phone = item.get("raw_phone")
-            website = item.get("website")
-
-            if not company_name:
-                continue
-
-            # Deduplicação inteligente
-            existing_lead = None
-            if norm_phone:
-                existing_lead = self.db.query(Lead).filter(Lead.phone == norm_phone).first()
-            if not existing_lead:
-                existing_lead = self.db.query(Lead).filter(
-                    Lead.company_name.ilike(company_name),
-                    Lead.city.ilike(item.get("city") or job.city)
-                ).first()
-
-            suppressed = is_phone_suppressed(self.db, norm_phone) if norm_phone else False
-
-            if existing_lead:
-                duplicate_count += 1
-                if website and not existing_lead.website:
-                    existing_lead.website = website
-                if item.get("rating") and not existing_lead.rating:
-                    existing_lead.rating = item.get("rating")
-                target_lead = existing_lead
-            else:
-                target_lead = Lead(
-                    user_id=job.user_id,
-                    company_name=company_name,
-                    phone=norm_phone,
-                    raw_phone=raw_phone,
-                    address=item.get("address"),
-                    city=item.get("city") or job.city,
-                    state=item.get("state") or job.state,
-                    country=item.get("country") or job.country,
-                    website=website,
-                    category=item.get("category"),
-                    segment=job.segment,
-                    rating=item.get("rating"),
-                    rating_count=item.get("rating_count"),
-                    source=item.get("source", "Google Maps"),
-                    status="nao_contatar" if suppressed else "novo",
-                    is_eligible=not suppressed,
-                )
-                self.db.add(target_lead)
-                self.db.flush()
-
-            # Vincula à automação global contínua
-            if not target_campaign_id:
+        # Se não tem campanha alvo especificada, vincula à automação global contínua
+        if not target_campaign_id:
+            try:
                 from app.api.v1.endpoints.automation import get_or_create_system_campaign
                 default_camp = get_or_create_system_campaign(self.db)
                 target_campaign_id = default_camp.id
+            except Exception as camp_err:
+                logger.warning(f"Não foi possível obter campanha padrão para importação: {camp_err}")
+                target_campaign_id = None
 
-            if target_campaign_id and target_lead.is_eligible and target_lead.phone:
-                assoc = self.db.query(CampaignLead).filter(
-                    CampaignLead.campaign_id == target_campaign_id,
-                    CampaignLead.lead_id == target_lead.id
-                ).first()
-                if not assoc:
-                    assoc = CampaignLead(
-                        campaign_id=target_campaign_id,
-                        lead_id=target_lead.id,
-                        status="aguardando"
+        imported_now = 0
+        duplicate_count = 0
+        linked_campaign_leads = set()
+
+        try:
+            for idx in selected_indices:
+                if idx < 0 or idx >= len(items):
+                    continue
+                item = items[idx]
+
+                company_name = item.get("company_name", "").strip()
+                norm_phone = item.get("phone")
+                raw_phone = item.get("raw_phone")
+                website = item.get("website")
+
+                if not company_name:
+                    continue
+
+                # Deduplicação inteligente
+                existing_lead = None
+                if norm_phone:
+                    existing_lead = self.db.query(Lead).filter(Lead.phone == norm_phone).first()
+                if not existing_lead and company_name:
+                    existing_lead = self.db.query(Lead).filter(
+                        Lead.company_name.ilike(company_name),
+                        Lead.city.ilike(item.get("city") or job.city)
+                    ).first()
+
+                suppressed = is_phone_suppressed(self.db, norm_phone) if norm_phone else False
+
+                if existing_lead:
+                    duplicate_count += 1
+                    if website and not existing_lead.website:
+                        existing_lead.website = website
+                    if item.get("rating") and not existing_lead.rating:
+                        existing_lead.rating = item.get("rating")
+                    target_lead = existing_lead
+                else:
+                    target_lead = Lead(
+                        user_id=job.user_id,
+                        company_name=company_name,
+                        phone=norm_phone,
+                        raw_phone=raw_phone,
+                        address=item.get("address"),
+                        city=item.get("city") or job.city,
+                        state=item.get("state") or job.state,
+                        country=item.get("country") or job.country,
+                        website=website,
+                        category=item.get("category"),
+                        segment=job.segment,
+                        rating=item.get("rating"),
+                        rating_count=item.get("rating_count"),
+                        source=item.get("source", "Google Maps"),
+                        status="nao_contatar" if suppressed else "novo",
+                        is_eligible=not suppressed,
                     )
-                    self.db.add(assoc)
+                    self.db.add(target_lead)
+                    self.db.flush()
 
-            item["is_imported"] = True
-            item["lead_id"] = target_lead.id
-            imported_now += 1
+                # Vincula com segurança e sem duplicação de chave
+                if target_campaign_id and target_lead.is_eligible and target_lead.phone:
+                    pair = (target_campaign_id, target_lead.id)
+                    if pair not in linked_campaign_leads:
+                        linked_campaign_leads.add(pair)
+                        add_campaign_lead_safe(
+                            self.db,
+                            campaign_id=target_campaign_id,
+                            lead_id=target_lead.id,
+                        )
 
-        # Atualiza o registro do job
-        job.extracted_items = items
-        job.saved_count = sum(1 for it in items if it.get("is_imported"))
-        job.duplicate_count += duplicate_count
-        self.db.commit()
+                item["is_imported"] = True
+                item["lead_id"] = target_lead.id
+                imported_now += 1
 
-        logger.info(f"Job {job_id}: {imported_now} leads importados com sucesso para a base (Campanha: {target_campaign_id})")
-        return {
-            "imported_count": imported_now,
-            "total_saved": job.saved_count,
-            "duplicate_count": duplicate_count
-        }
+            # Atualiza o registro do job
+            job.extracted_items = items
+            job.saved_count = sum(1 for it in items if it.get("is_imported"))
+            job.duplicate_count = (job.duplicate_count or 0) + duplicate_count
+            self.db.commit()
 
-        return job
+            logger.info(f"Job {job_id}: {imported_now} leads importados com sucesso para a base (Campanha: {target_campaign_id})")
+            return {
+                "imported_count": imported_now,
+                "total_saved": job.saved_count,
+                "duplicate_count": duplicate_count
+            }
+        except Exception as e:
+            self.db.rollback()
+            logger.error(f"Erro ao importar leads do job {job_id}: {e}")
+            raise e

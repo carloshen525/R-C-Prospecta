@@ -81,9 +81,9 @@ def create_campaign(camp_in: CampaignCreate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(campaign)
 
-    # Associa leads selecionados
+    # Associa leads selecionados (deduplicando ids)
     if camp_in.lead_ids:
-        for lid in camp_in.lead_ids:
+        for lid in set(camp_in.lead_ids):
             assoc = CampaignLead(campaign_id=campaign.id, lead_id=lid, status="aguardando")
             db.add(assoc)
         db.commit()
