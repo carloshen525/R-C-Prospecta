@@ -137,7 +137,14 @@ class CampaignExecutionEngine:
             Message.status.in_(["enviado", "entregue", "lido"])
         ).count()
 
-        if already_sent_count >= 3 or lead.status in ("contatado", "bloqueado", "sem_whatsapp", "respondeu", "interessado", "sem_interesse", "nao_contatar"):
+        # "contatado" NÃO bloqueia as partes 2 e 3 da sequência em andamento:
+        # só bloqueia quando o lead foi marcado como contatado sem nenhuma mensagem enviada.
+        blocked_statuses = ("bloqueado", "sem_whatsapp", "respondeu", "interessado", "sem_interesse", "nao_contatar")
+        if (
+            already_sent_count >= 3
+            or lead.status in blocked_statuses
+            or (lead.status == "contatado" and already_sent_count == 0)
+        ):
             logger.warning(f"[ANTI-DUPLICIDADE] Lead {lead_id} ({lead.company_name}) já possui {already_sent_count} msgs enviadas ou status={lead.status}. Cancelando pendentes.")
             self.db.query(Message).filter(
                 Message.lead_id == lead_id,
@@ -199,6 +206,51 @@ class CampaignExecutionEngine:
 
         return results
 
+    def requeue_legacy_cancelled_followups(self, limit: int = 100) -> int:
+        """Recupera as partes 2 e 3 canceladas pelo bug antigo que marcava o lead
+        como 'contatado' logo após o envio da parte 1 (deixando só 1 mensagem)."""
+        marker = "%lead está em status 'contatado'%"
+        candidates = self.db.query(Message).filter(
+            Message.part_number.in_([2, 3]),
+            Message.status == "cancelado",
+            Message.error_message.like(marker),
+        ).order_by(Message.id.asc()).limit(limit).all()
+
+        terminal_statuses = ("bloqueado", "sem_whatsapp", "respondeu", "interessado", "sem_interesse", "nao_contatar")
+        requeued = 0
+        for msg in candidates:
+            lead = self.db.query(Lead).filter(Lead.id == msg.lead_id).first()
+            if not lead or lead.status in terminal_statuses:
+                continue
+
+            sent_count = self.db.query(Message).filter(
+                Message.lead_id == lead.id,
+                Message.status.in_(["enviado", "entregue", "lido"]),
+            ).count()
+            if sent_count == 0 or sent_count >= 3:
+                continue
+
+            already_pending = self.db.query(Message).filter(
+                Message.lead_id == lead.id,
+                Message.part_number == msg.part_number,
+                Message.status.in_(["pendente", "na_fila"]),
+            ).first()
+            if already_pending:
+                continue
+
+            msg.status = "pendente"
+            msg.error_message = None
+            msg.scheduled_for = datetime.utcnow()
+            lead.status = "mensagens_geradas"
+            lead.is_eligible = True
+            requeued += 1
+
+        if requeued:
+            self.db.commit()
+            logger.info(f"[RECUPERAÇÃO] {requeued} follow-ups cancelados pelo bug de status foram reagendados.")
+
+        return requeued
+
     def dispatch_next_batch(self, max_messages: int = 5) -> List[Dict[str, Any]]:
         """
         Processa mensagens prontas para envio da fila.
@@ -211,6 +263,12 @@ class CampaignExecutionEngine:
         if status_setting and status_setting.value and status_setting.value.lower() == "pausada":
             logger.info("Motor de prospecção: automação está PAUSADA pelo usuário.")
             return []
+
+        # 0.1 Recupera follow-ups (partes 2/3) cancelados pelo bug antigo de status
+        try:
+            self.requeue_legacy_cancelled_followups()
+        except Exception as rec_err:
+            logger.warning(f"Falha ao recuperar follow-ups antigos: {rec_err}")
 
         # 1. Verifica se a janela de horário e dia permitido está aberta
         window_open, window_msg = is_within_sending_window(db=self.db)
@@ -241,18 +299,35 @@ class CampaignExecutionEngine:
                 logger.info(f"Aguardando delay de segurança entre leads: {wait_sec}s restantes (mínimo de {min_interval}s configurado).")
                 return []
 
-        # 3. Busca mensagens de Partes pendentes agendadas
-        pending_first_msgs = self.db.query(Message).join(Campaign).join(Lead).filter(
+        # 3. Busca mensagens pendentes agendadas (partes 1, 2 ou 3).
+        # Incluir as partes 2/3 permite retomar sequências interrompidas sem perder follow-ups.
+        pending_msgs = self.db.query(Message).join(Campaign).join(Lead).filter(
             Campaign.status == "ativa",
             Lead.status.notin_(["contatado", "bloqueado", "nao_contatar", "respondeu", "interessado", "sem_interesse", "sem_whatsapp", "erro"]),
             Lead.is_eligible == True,
             Message.status.in_(["pendente", "na_fila"]),
-            Message.part_number == 1,
+            Message.part_number.in_([1, 2, 3]),
             Message.scheduled_for <= now_utc
-        ).order_by(Message.scheduled_for.asc()).limit(max_messages).all()
+        ).order_by(Message.scheduled_for.asc()).limit(max_messages * 3).all()
 
         results = []
-        for fmsg in pending_first_msgs:
+        processed_leads = set()
+        for fmsg in pending_msgs:
+            lead_key = (fmsg.lead_id, fmsg.campaign_id)
+            if lead_key in processed_leads:
+                continue
+
+            # Follow-up só é processado se a parte anterior já foi enviada
+            if fmsg.part_number > 1:
+                prev_sent = self.db.query(Message.id).filter(
+                    Message.lead_id == fmsg.lead_id,
+                    Message.part_number == fmsg.part_number - 1,
+                    Message.status.in_(["enviado", "entregue", "lido"]),
+                ).first()
+                if not prev_sent:
+                    continue
+
+            processed_leads.add(lead_key)
             seq_results = self.send_lead_sequence(lead_id=fmsg.lead_id, campaign_id=fmsg.campaign_id)
             results.extend(seq_results)
             # Se o lead foi enviado com sucesso, encerra o lote para aguardar o intervalo do próximo
@@ -342,8 +417,11 @@ class CampaignExecutionEngine:
             self.db.commit()
             return {"status": "cancelled", "reason": msg.error_message}
 
-        # Verifica se o lead não respondeu, foi finalizado ou está na lista de supressão
-        if lead.status in ("contatado", "bloqueado", "sem_whatsapp", "respondeu", "interessado", "sem_interesse", "nao_contatar"):
+        # Verifica se o lead não respondeu, foi finalizado ou está na lista de supressão.
+        # "contatado" só impede uma NOVA primeira mensagem, nunca as partes 2 e 3 da
+        # sequência que já está em andamento.
+        blocked_statuses = ("bloqueado", "sem_whatsapp", "respondeu", "interessado", "sem_interesse", "nao_contatar")
+        if lead.status in blocked_statuses or (lead.status == "contatado" and msg.part_number == 1):
             msg.status = "cancelado"
             msg.error_message = f"Envio cancelado pois o lead está em status '{lead.status}'"
             self.db.commit()
@@ -361,7 +439,8 @@ class CampaignExecutionEngine:
         # 3. Verifica se o envio anterior da sequência (se houver) foi enviado com sucesso
         if msg.part_number > 1:
             prev_msg = self.db.query(Message).filter(
-                Message.sequence_id == msg.sequence_id,
+                Message.lead_id == lead.id,
+                Message.campaign_id == campaign.id,
                 Message.part_number == msg.part_number - 1
             ).first()
             if not prev_msg or prev_msg.status not in ("enviado", "entregue", "lido"):
@@ -412,12 +491,12 @@ class CampaignExecutionEngine:
             msg.sent_at = datetime.utcnow()
             msg.error_message = None
 
-            # Atualiza status do lead e campaign_lead
+            # Atualiza status do lead e campaign_lead.
+            # O lead só é encerrado como "contatado" após a ÚLTIMA parte da sequência;
+            # as partes 2 e 3 precisam continuar elegíveis para serem enviadas.
             if msg.part_number == 3:
                 lead.status = "contatado"
                 lead.is_eligible = False
-            elif lead.status == "mensagens_geradas" or lead.status == "novo":
-                lead.status = "contatado"
 
             cl = self.db.query(CampaignLead).filter(
                 CampaignLead.campaign_id == campaign.id,
