@@ -159,6 +159,7 @@ export default function ExtratorPage() {
   async function handleImportFile(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!importFile) return;
+    const form = e.currentTarget;
     setFileImporting(true);
     setFileMessage(null);
     try {
@@ -170,7 +171,7 @@ export default function ExtratorPage() {
         type: "success",
         text: res.message || `${res.imported_count} contatos importados com sucesso!`,
       });
-      e.currentTarget.reset();
+      form.reset();
       setImportFile(null);
       loadData();
     } catch (err: any) {
