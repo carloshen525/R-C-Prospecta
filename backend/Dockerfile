@@ -13,7 +13,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-RUN playwright install chromium --with-deps
+
+# O Chromium só é instalado quando o extrator local está habilitado.
+# Na nuvem (EasyPanel) o build usa INSTALL_EXTRACTOR=false e a extração não roda.
+ARG INSTALL_EXTRACTOR=false
+RUN if [ "$INSTALL_EXTRACTOR" = "true" ]; then playwright install chromium --with-deps; fi
 
 COPY . .
 

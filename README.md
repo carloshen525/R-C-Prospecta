@@ -62,7 +62,9 @@ git push -u origin main
    - Monitor de status da janela de envio útil (07:00 às 18:30 no fuso de São Paulo).
 
 2. **Extrator de Leads (Lead Acquisition Service)**
-   - Arquitetura de adaptadores extensíveis (Google Places API e OpenStreetMap/Nominatim).
+   - Arquitetura de adaptadores extensíveis (Google Maps Scraper, Google Places API e OpenStreetMap/Nominatim).
+   - O **scraper do Google Maps roda somente na instalação local** (`EXTRACTOR_ENABLED=true`); na nuvem ele fica desabilitado.
+   - Exportação dos contatos em **arquivo JSON** e importação desse arquivo no sistema online, que cria os leads e já os coloca na fila de prospecção.
    - Normalização automática de telefones brasileiros e internacionais em formato **E.164** (`+55...`).
    - Deduplicação inteligente e associação automática às campanhas selecionadas.
 
@@ -100,6 +102,43 @@ git push -u origin main
    - Exportação completa dos leads em formato CSV (UTF-8 com BOM).
 
 ---
+
+## 🖥️ Extrator local → arquivo JSON → nuvem
+
+O extrator do Google Maps (Playwright/Chromium) foi pensado para rodar **apenas no seu computador**.
+
+1. Na sua máquina, dê **duplo clique** em `iniciar-extrator-local.bat` (Windows).
+   Ele sobe Postgres, Redis, backend, worker e frontend com o extrator habilitado e abre
+   `http://localhost:3000/extrator`. Para parar, use `parar-extrator-local.bat`.
+   Equivalente manual:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build postgres redis backend celery_worker frontend
+   ```
+   O overlay `docker-compose.local.yml` usa `EXTRACTOR_ENABLED=true` e instala o Chromium
+   (`INSTALL_EXTRACTOR=true`), além de expor as portas 3000/8000. Na nuvem, mantenha
+   `EXTRACTOR_ENABLED=false` para não instalar navegador e bloquear a extração (a nuvem só importa arquivos).
+2. Faça a extração normalmente no módulo **Extrator de Leads**.
+3. Abra **Selecionar Leads** e clique em **Exportar JSON**. O arquivo `prospectai-leads-<id>.json` é baixado.
+4. No sistema online, use o card **Importar contatos do extrator local**, escolha o arquivo, selecione a campanha
+   (ou deixe a campanha automática) e clique em **Importar arquivo**.
+5. O sistema valida o formato, deduplica por telefone/nome, cria os leads e os vincula com status `aguardando`,
+   entrando na fila contínua de prospecção.
+
+Formato aceito (versão 1):
+
+```json
+{
+  "format": "prospectai.extraction",
+  "version": 1,
+  "segment": "Dentista",
+  "city": "São José dos Campos",
+  "state": "SP",
+  "country": "Brasil",
+  "items": [
+    { "company_name": "Clínica Exemplo", "phone": "+5512981291053", "website": "https://..." }
+  ]
+}
+```
 
 ## 🛠️ Stack Tecnológica
 

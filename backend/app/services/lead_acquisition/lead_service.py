@@ -1,5 +1,6 @@
 import re
 import time
+from datetime import datetime
 from typing import Optional, List, Dict, Any, Tuple
 from sqlalchemy.orm import Session
 from app.models.lead import Lead
@@ -12,6 +13,12 @@ from app.services.lead_acquisition.nominatim_adapter import NominatimAdapter
 from app.services.lead_acquisition.google_places_adapter import GooglePlacesAdapter
 from app.services.lead_acquisition.google_maps_scraper_adapter import GoogleMapsScraperAdapter
 from app.services.utils.campaign_association import add_campaign_lead_safe
+from app.schemas.extraction_file import (
+    EXTRACTION_FILE_FORMAT,
+    EXTRACTION_FILE_VERSION,
+    EXTRACTION_FILE_MAX_ITEMS,
+    EXTRACTION_FILE_ITEM_FIELDS,
+)
 from app.core.logging import logger
 
 def normalize_phone_e164(raw_phone: Optional[str], default_country_code: str = "55") -> Optional[str]:
@@ -73,6 +80,11 @@ class LeadAcquisitionService:
 
         try:
             selected_source = getattr(job, "source", None) or "google_scraper"
+            if selected_source in ("google_scraper", "auto") and not settings.EXTRACTOR_ENABLED:
+                raise ValueError(
+                    "Extração via navegador (Google Maps) está desabilitada neste servidor. "
+                    "Rode o extrator na sua máquina e importe o arquivo JSON exportado."
+                )
             logger.info(f"Job {job_id}: Executando com motor '{selected_source}' para '{job.segment}' em {job.city}-{job.state}")
 
             if selected_source == "google_places":
@@ -370,9 +382,144 @@ class LeadAcquisitionService:
             return {
                 "imported_count": imported_now,
                 "total_saved": job.saved_count,
-                "duplicate_count": duplicate_count
+                "duplicate_count": duplicate_count,
+                "campaign_id": target_campaign_id,
             }
         except Exception as e:
             self.db.rollback()
             logger.error(f"Erro ao importar leads do job {job_id}: {e}")
             raise e
+
+    def build_export_file(
+        self,
+        job_id: int,
+        selected_indices: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        """Monta o arquivo JSON que leva os contatos extraídos localmente para a nuvem."""
+        job = self.db.query(ExtractionJob).filter(ExtractionJob.id == job_id).first()
+        if not job:
+            raise ValueError(f"Job {job_id} não encontrado")
+
+        raw_items = job.extracted_items or []
+        selected = set(selected_indices) if selected_indices is not None else None
+        items = [
+            {field: item.get(field) for field in EXTRACTION_FILE_ITEM_FIELDS}
+            for idx, item in enumerate(raw_items)
+            if isinstance(item, dict)
+            and (item.get("company_name") or "").strip()
+            and (selected is None or idx in selected)
+        ]
+        if not items:
+            raise ValueError("Nenhum contato selecionado para exportar.")
+
+        return {
+            "format": EXTRACTION_FILE_FORMAT,
+            "version": EXTRACTION_FILE_VERSION,
+            "exported_at": datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+            "source": job.source or "google_scraper",
+            "segment": job.segment,
+            "city": job.city,
+            "state": job.state,
+            "country": job.country,
+            "items": items,
+        }
+
+    def import_from_file(
+        self,
+        payload: Dict[str, Any],
+        campaign_id: Optional[int] = None,
+        user_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Importa um arquivo exportado pelo extrator local, criando os leads e
+        vinculando-os à campanha para entrarem na fila de prospecção."""
+        if not isinstance(payload, dict):
+            raise ValueError("Arquivo inválido: o conteúdo deve ser um JSON de exportação do extrator local.")
+
+        if payload.get("format") != EXTRACTION_FILE_FORMAT:
+            raise ValueError(
+                f"Arquivo não reconhecido. Exporte os contatos pelo botão 'Exportar JSON' "
+                f"do extrator local (formato esperado: {EXTRACTION_FILE_FORMAT})."
+            )
+
+        version = payload.get("version")
+        if version != EXTRACTION_FILE_VERSION:
+            raise ValueError(
+                f"Versão de arquivo não suportada ({version}). Versão esperada: {EXTRACTION_FILE_VERSION}."
+            )
+
+        raw_items = payload.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("O arquivo não contém contatos para importar.")
+        if len(raw_items) > EXTRACTION_FILE_MAX_ITEMS:
+            raise ValueError(
+                f"O arquivo excede o limite de {EXTRACTION_FILE_MAX_ITEMS} contatos por importação."
+            )
+
+        segment = (payload.get("segment") or "").strip() or "Importação local"
+        file_city = (payload.get("city") or "").strip()
+        file_state = (payload.get("state") or "").strip()
+        file_country = (payload.get("country") or "Brasil").strip() or "Brasil"
+        if not file_city or not file_state:
+            raise ValueError("O arquivo precisa informar cidade e estado de origem dos contatos.")
+
+        items: List[Dict[str, Any]] = []
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            company_name = (raw.get("company_name") or "").strip()
+            if not company_name:
+                continue
+
+            raw_phone = raw.get("raw_phone") or raw.get("phone")
+            norm_phone = normalize_phone_e164(raw.get("phone") or raw_phone)
+            items.append({
+                "index": len(items),
+                "company_name": company_name,
+                "phone": norm_phone,
+                "raw_phone": raw_phone,
+                "address": raw.get("address"),
+                "city": (raw.get("city") or "").strip() or file_city,
+                "state": (raw.get("state") or "").strip() or file_state,
+                "country": (raw.get("country") or "").strip() or file_country,
+                "website": raw.get("website"),
+                "rating": raw.get("rating"),
+                "rating_count": raw.get("rating_count"),
+                "category": raw.get("category") or segment,
+                "source": raw.get("source") or "Google Maps",
+                "is_imported": False,
+                "lead_id": None,
+            })
+
+        if not items:
+            raise ValueError("Nenhum contato válido encontrado no arquivo (verifique o campo 'company_name').")
+
+        job = ExtractionJob(
+            user_id=user_id,
+            segment=segment,
+            city=file_city,
+            state=file_state,
+            country=file_country,
+            desired_qty=len(items),
+            has_phone_filter=False,
+            has_website_filter=False,
+            source="file_import",
+            auto_import=False,
+            campaign_id=campaign_id,
+            status="completed",
+            found_count=len(items),
+            processed_count=len(items),
+            saved_count=0,
+            duplicate_count=0,
+            execution_time_seconds=0.0,
+            extracted_items=items,
+        )
+        self.db.add(job)
+        self.db.flush()
+
+        result = self.import_selected_leads(
+            job_id=job.id,
+            selected_indices=list(range(len(items))),
+            campaign_id=campaign_id,
+        )
+        result["job_id"] = job.id
+        return result

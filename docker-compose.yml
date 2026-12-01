@@ -33,6 +33,8 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+      args:
+        - INSTALL_EXTRACTOR=${EXTRACTOR_ENABLED:-false}
     restart: unless-stopped
     command: >
       sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
@@ -40,6 +42,7 @@ services:
       - "8000"
     environment:
       - ENVIRONMENT=production
+      - EXTRACTOR_ENABLED=${EXTRACTOR_ENABLED:-false}
       - DATABASE_URL=postgresql://${POSTGRES_USER:-prospect_user}:${POSTGRES_PASSWORD:-prospect_secret_pass}@postgres:5432/${POSTGRES_DB:-prospect_ai_db}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
@@ -54,10 +57,13 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+      args:
+        - INSTALL_EXTRACTOR=${EXTRACTOR_ENABLED:-false}
     restart: unless-stopped
     command: celery -A app.celery_app.celery worker --loglevel=info --concurrency=2
     environment:
       - ENVIRONMENT=production
+      - EXTRACTOR_ENABLED=${EXTRACTOR_ENABLED:-false}
       - DATABASE_URL=postgresql://${POSTGRES_USER:-prospect_user}:${POSTGRES_PASSWORD:-prospect_secret_pass}@postgres:5432/${POSTGRES_DB:-prospect_ai_db}
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0

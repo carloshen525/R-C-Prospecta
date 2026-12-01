@@ -17,9 +17,10 @@ const API_BASE_URL = getApiBaseUrl();
 
 export async function fetchApi<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const url = `${API_BASE_URL}${endpoint}`;
+  const isFormData = typeof FormData !== "undefined" && options.body instanceof FormData;
   
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(isFormData ? {} : { "Content-Type": "application/json" }),
     ...(options.headers as Record<string, string> || {}),
   };
 
@@ -84,6 +85,43 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data),
     }),
+  getExtractorStatus: () => fetchApi<any>("/extraction/status"),
+  importExtractionFile: (file: File, campaignId?: number) => {
+    const formData = new FormData();
+    formData.append("file", file);
+    if (campaignId) formData.append("campaign_id", String(campaignId));
+    return fetchApi<any>("/extraction/import-file", { method: "POST", body: formData });
+  },
+  exportExtractionJob: async (jobId: number, selectedIndices?: number[]) => {
+    const headers: Record<string, string> = {};
+    if (typeof window !== "undefined") {
+      const token = localStorage.getItem("prospect_token");
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+    }
+    const query = selectedIndices && selectedIndices.length > 0
+      ? `?selected_indices=${selectedIndices.join(",")}`
+      : "";
+    const response = await fetch(`${API_BASE_URL}/extraction/${jobId}/export${query}`, { headers });
+    if (!response.ok) {
+      let errorMsg = `Erro ${response.status}: ${response.statusText}`;
+      try {
+        const errorJson = await response.json();
+        if (typeof errorJson.detail === "string") errorMsg = errorJson.detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(errorMsg);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `prospectai-leads-${jobId}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  },
 
   // Leads
   listLeads: (params: Record<string, any> = {}) => {

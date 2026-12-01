@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     # Google Maps / Places API
     GOOGLE_MAPS_API_KEY: Optional[str] = ""
 
+    # Extrator via navegador (Playwright). Habilitado apenas na instalação local.
+    # Na nuvem mantenha "false": a nuvem só importa o arquivo JSON exportado.
+    EXTRACTOR_ENABLED: bool = False
+
     # IA Providers
     DEFAULT_AI_PROVIDER: str = "gemini"
     FALLBACK_AI_PROVIDER: str = "groq"

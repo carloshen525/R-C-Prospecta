@@ -22,7 +22,10 @@ import {
   Globe,
   MapPin,
   Sparkles,
-  Zap
+  Zap,
+  Upload,
+  Download,
+  FileJson
 } from "lucide-react";
 import { api } from "@/lib/api";
 
@@ -50,19 +53,31 @@ export default function ExtratorPage() {
   const [curationCampaignId, setCurationCampaignId] = useState<string>("");
   const [importing, setImporting] = useState<boolean>(false);
   const [curationMessage, setCurationMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [exporting, setExporting] = useState<boolean>(false);
+
+  // Extrator local -> arquivo JSON -> nuvem
+  const [extractorEnabled, setExtractorEnabled] = useState<boolean | null>(null);
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importCampaignId, setImportCampaignId] = useState<string>("");
+  const [fileImporting, setFileImporting] = useState<boolean>(false);
+  const [fileMessage, setFileMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   async function loadData() {
     setFetchingJobs(true);
     try {
-      const [campsRes, jobsRes, settingsRes] = await Promise.all([
+      const [campsRes, jobsRes, settingsRes, extractorStatus] = await Promise.all([
         api.listCampaigns(),
         api.listExtractionJobs(),
         api.getSettings(),
+        api.getExtractorStatus().catch(() => null),
       ]);
       setCampaigns(campsRes || []);
       setJobs(jobsRes || []);
       if (settingsRes?.google_maps) {
         setGooglePlacesActive(settingsRes.google_maps.is_configured);
+      }
+      if (extractorStatus) {
+        setExtractorEnabled(!!extractorStatus.extractor_enabled);
       }
     } catch (err) {
       console.error("Erro ao carregar dados do extrator:", err);
@@ -141,8 +156,62 @@ export default function ExtratorPage() {
     }
   }
 
+  async function handleImportFile(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!importFile) return;
+    setFileImporting(true);
+    setFileMessage(null);
+    try {
+      const res = await api.importExtractionFile(
+        importFile,
+        importCampaignId ? Number(importCampaignId) : undefined
+      );
+      setFileMessage({
+        type: "success",
+        text: res.message || `${res.imported_count} contatos importados com sucesso!`,
+      });
+      e.currentTarget.reset();
+      setImportFile(null);
+      loadData();
+    } catch (err: any) {
+      setFileMessage({
+        type: "error",
+        text: err.message || "Erro ao importar o arquivo do extrator local.",
+      });
+    } finally {
+      setFileImporting(false);
+    }
+  }
+
+  async function handleExportJson() {
+    if (!curationJob) return;
+    setExporting(true);
+    setCurationMessage(null);
+    try {
+      await api.exportExtractionJob(curationJob.id, selectedIndices);
+      setCurationMessage({
+        type: "success",
+        text: `Arquivo JSON gerado com ${selectedIndices.length} contato(s). Envie-o na tela online em 'Importar contatos do extrator local'.`,
+      });
+    } catch (err: any) {
+      setCurationMessage({
+        type: "error",
+        text: err.message || "Erro ao exportar os contatos.",
+      });
+    } finally {
+      setExporting(false);
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (extractorEnabled === false) {
+      setMessage({
+        type: "error",
+        text: "A extração Google Maps roda somente na sua máquina. Use a importação do arquivo JSON.",
+      });
+      return;
+    }
     setLoading(true);
     setMessage(null);
 
@@ -220,6 +289,77 @@ export default function ExtratorPage() {
           )}
         </div>
 
+        {/* Importação do arquivo JSON gerado pelo extrator local */}
+        <div className="bg-white border border-emerald-200 rounded-xl p-5 shadow-xs">
+          <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+                <FileJson className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">Importar contatos do extrator local</h2>
+                <p className="text-[11px] text-slate-600 mt-0.5 max-w-xl">
+                  Extrator Google Maps à parte, rode na sua máquina e exporte o arquivo JSON. Aqui o sistema cria os
+                  leads, deduplica e já coloca na fila de prospecção da campanha escolhida.
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleImportFile} className="flex flex-wrap items-center gap-2 text-xs">
+              <input
+                type="file"
+                accept="application/json,.json"
+                onChange={(e) => setImportFile(e.target.files?.[0] || null)}
+                className="block text-[11px] text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-slate-100 file:text-slate-700 hover:file:bg-slate-200 file:font-medium file:cursor-pointer"
+              />
+              <select
+                value={importCampaignId}
+                onChange={(e) => setImportCampaignId(e.target.value)}
+                className="px-3 py-1.5 border border-slate-200 rounded-lg text-slate-900 bg-white font-medium"
+              >
+                <option value="">Campanha automática (padrão)</option>
+                {campaigns.map((c: any) => (
+                  <option key={c.id} value={c.id}>{c.name}</option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                disabled={fileImporting || !importFile}
+                className="py-1.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg transition-colors flex items-center gap-1.5 disabled:opacity-50 shadow-xs"
+              >
+                {fileImporting ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Importando...</span>
+                  </>
+                ) : (
+                  <>
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Importar arquivo</span>
+                  </>
+                )}
+              </button>
+            </form>
+          </div>
+
+          {fileMessage && (
+            <div
+              className={`mt-3 p-3 rounded-lg text-xs flex items-start gap-2 ${
+                fileMessage.type === "success"
+                  ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                  : "bg-red-50 text-red-800 border border-red-200"
+              }`}
+            >
+              {fileMessage.type === "success" ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+              )}
+              <span>{fileMessage.text}</span>
+            </div>
+          )}
+        </div>
+
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
           {/* Formulário de Busca */}
           <div className="lg:col-span-1 bg-white border border-slate-200 rounded-xl p-6 shadow-xs h-fit">
@@ -242,6 +382,13 @@ export default function ExtratorPage() {
                   <AlertCircle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
                 )}
                 <span>{message.text}</span>
+              </div>
+            )}
+
+            {extractorEnabled === false && (
+              <div className="mb-4 p-3 rounded-lg text-[11px] bg-blue-50 text-blue-900 border border-blue-200">
+                A extração via navegador está desabilitada neste servidor. Ela roda apenas na sua máquina; aqui use
+                a <strong>importação do arquivo JSON</strong> acima.
               </div>
             )}
 
@@ -372,13 +519,18 @@ export default function ExtratorPage() {
 
               <button
                 type="submit"
-                disabled={loading}
+                disabled={loading || extractorEnabled === false}
                 className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-medium rounded-lg shadow-xs transition-colors flex items-center justify-center gap-2 disabled:opacity-50 mt-4"
               >
                 {loading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>Iniciando Tarefa...</span>
+                  </>
+                ) : extractorEnabled === false ? (
+                  <>
+                    <AlertCircle className="w-4 h-4" />
+                    <span>Extração indisponível na nuvem</span>
                   </>
                 ) : (
                   <>
@@ -576,6 +728,20 @@ export default function ExtratorPage() {
                 </div>
 
                 <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleExportJson}
+                    disabled={exporting || selectedIndices.length === 0}
+                    className="py-1.5 px-3 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium rounded-lg text-xs transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {exporting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>Exportar JSON</span>
+                  </button>
+
                   <span className="text-[11px] bg-emerald-50 text-emerald-800 px-2.5 py-1 rounded-md font-semibold border border-emerald-200">
                     ⚡ Fila Automática de Prospecção
                   </span>
