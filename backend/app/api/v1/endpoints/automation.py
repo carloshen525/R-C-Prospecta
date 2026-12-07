@@ -20,7 +20,7 @@ from app.core.scheduler_rules import is_within_sending_window, get_now_in_brazil
 from app.services.ai_providers.ai_service import AIService
 from app.services.website_analysis.analyzer import WebsiteAnalysisService
 from app.services.campaigns.engine import CampaignExecutionEngine
-from app.services.message_generator.generator import MessageGeneratorService, SYSTEM_PROMPT as DEFAULT_PROMPT
+from app.services.message_generator.generator import SYSTEM_PROMPT as DEFAULT_PROMPT
 from app.core.logging import logger
 
 router = APIRouter()
@@ -99,11 +99,23 @@ def get_automation_status(db: Session = Depends(get_db)):
     sent_today = usage.contacts_sent_count if usage else 0
     daily_limit = int(get_setting_val(db, "DAILY_CONTACT_LIMIT", 20))
 
+    heartbeat = get_setting_val(db, "AUTOMATION_HEARTBEAT", None)
+    heartbeat_age = None
+    if heartbeat:
+        try:
+            from datetime import datetime
+            heartbeat_age = int((datetime.utcnow() - datetime.fromisoformat(heartbeat)).total_seconds())
+        except Exception:
+            heartbeat_age = None
+
     return {
         "status": status,
         "is_active": status.lower() == "ativa",
         "is_window_open": window_open,
         "window_message": window_msg,
+        "engine_heartbeat": heartbeat,
+        "engine_heartbeat_age_seconds": heartbeat_age,
+        "engine_running": heartbeat_age is not None and heartbeat_age <= 180,
         "sent_today": sent_today,
         "daily_limit": daily_limit
     }
@@ -393,52 +405,21 @@ def dispatch_automation_now(db: Session = Depends(get_db)):
             detail="A automação está PAUSADA. Ative a automação para disparar mensagens."
         )
 
-    camp = get_or_create_system_campaign(db)
-    
-    # Busca leads pendentes na fila
-    pending_leads = db.query(Lead).filter(
-        Lead.status.in_(["novo", "aguardando", "na_fila", "mensagens_geradas"]),
-        Lead.is_eligible == True,
-        Lead.phone.isnot(None)
-    ).order_by(Lead.created_at.asc()).limit(5).all()
+    engine = CampaignExecutionEngine(db=db)
+    result = engine.process_waiting_queue(max_leads=5, apply_min_interval=False)
 
-    if not pending_leads:
+    if not result["results"] and not result["errors"]:
         return {
             "status": "idle",
             "message": "Nenhum lead com telefone válido aguardando na fila de automação.",
             "dispatched_count": 0
         }
 
-    ai_service = AIService(db=db)
-    generator = MessageGeneratorService(db=db, ai_service=ai_service)
-    engine = CampaignExecutionEngine(db=db)
-
-    dispatched = 0
-    errors = []
-
-    for lead in pending_leads:
-        try:
-            # 1. Garante que as mensagens existem
-            existing_msgs = db.query(Message).filter(Message.lead_id == lead.id).count()
-            if existing_msgs == 0:
-                generator.generate_for_lead(campaign_id=camp.id, lead_id=lead.id)
-            
-            # 2. Envia a sequência completa de 3 mensagens para este lead
-            results = engine.send_lead_sequence(lead_id=lead.id, campaign_id=camp.id)
-            if results and any(r.get("status") == "success" for r in results):
-                dispatched += 1
-            else:
-                last_err = results[-1].get("error") if results else "Erro desconhecido"
-                errors.append(f"{lead.company_name}: {last_err}")
-        except Exception as e:
-            logger.error(f"Erro ao processar lead {lead.id} na automação: {e}")
-            errors.append(f"{lead.company_name}: {str(e)}")
-
     return {
         "status": "success",
-        "message": f"Processamento concluído. {dispatched} lead(s) contatados com sequência de 3 mensagens.",
-        "dispatched_count": dispatched,
-        "errors": errors
+        "message": f"Processamento concluído. {result['processed']} lead(s) contatados com sequência de 3 mensagens.",
+        "dispatched_count": result["processed"],
+        "errors": result["errors"]
     }
 
 @router.get("/history")

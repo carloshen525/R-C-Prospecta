@@ -66,6 +66,45 @@ def test_send_lead_sequence_sends_all_three_parts(db_session, monkeypatch):
     assert lead.is_eligible is False
 
 
+def test_process_waiting_queue_sends_lead_with_generated_messages(db_session, monkeypatch):
+    monkeypatch.setattr("app.services.campaigns.engine.is_within_sending_window", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    campaign, lead = _create_base(db_session)
+    msgs = [_add_message(db_session, campaign, lead, part) for part in (1, 2, 3)]
+
+    evolution = FakeEvolutionClient()
+    engine = CampaignExecutionEngine(db_session, evolution_client=evolution)
+    result = engine.process_waiting_queue(max_leads=5, apply_min_interval=False)
+
+    assert result["processed"] == 1
+    assert len(evolution.sent) == 3
+    for msg in msgs:
+        db_session.refresh(msg)
+        assert msg.status == "enviado"
+    db_session.refresh(lead)
+    assert lead.status == "contatado"
+
+
+def test_process_waiting_queue_ignores_paused_automation(db_session, monkeypatch):
+    from app.models.setting import Setting
+
+    monkeypatch.setattr("app.services.campaigns.engine.is_within_sending_window", lambda *a, **k: (True, "ok"))
+    db_session.add(Setting(key="AUTOMATION_STATUS", value="pausada"))
+    db_session.commit()
+
+    campaign, lead = _create_base(db_session)
+    _add_message(db_session, campaign, lead, 1)
+
+    evolution = FakeEvolutionClient()
+    engine = CampaignExecutionEngine(db_session, evolution_client=evolution)
+    result = engine.process_waiting_queue(max_leads=5, apply_min_interval=False)
+
+    assert result["processed"] == 0
+    assert result["reason"] == "automação pausada"
+    assert len(evolution.sent) == 0
+
+
 def test_requeue_legacy_cancelled_followups_and_send_them(db_session, monkeypatch):
     monkeypatch.setattr("app.services.campaigns.engine.is_within_sending_window", lambda *a, **k: (True, "ok"))
     monkeypatch.setattr("time.sleep", lambda *_: None)

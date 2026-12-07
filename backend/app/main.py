@@ -67,11 +67,13 @@ async def lifespan(app: FastAPI):
                 db_loop = SessionLocal()
                 try:
                     engine_loop = CampaignExecutionEngine(db=db_loop)
-                    engine_loop.dispatch_next_batch(max_messages=1)
+                    cycle_results = engine_loop.dispatch_next_batch(max_messages=1)
+                    if cycle_results:
+                        logger.info(f"[CICLO AUTOMÁTICO] {len(cycle_results)} mensagem(ns) processada(s).")
                 finally:
                     db_loop.close()
             except Exception as loop_err:
-                logger.debug(f"Ciclo automático de verificação: {loop_err}")
+                logger.warning(f"Erro no ciclo automático de verificação: {loop_err}")
             await asyncio.sleep(60)
 
     loop_task = asyncio.create_task(continuous_dispatcher_task())

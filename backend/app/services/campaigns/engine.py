@@ -251,12 +251,110 @@ class CampaignExecutionEngine:
 
         return requeued
 
+    def process_waiting_queue(
+        self,
+        max_leads: int = 5,
+        apply_min_interval: bool = True,
+    ) -> Dict[str, Any]:
+        """Processa leads aguardando na fila: gera as mensagens quando necessário
+        e dispara a sequência completa. É a MESMA rotina usada pelo botão manual
+        e pelo motor automático, evitando divergência de comportamento."""
+        from app.models.setting import Setting
+
+        status_setting = self.db.query(Setting).filter(Setting.key == "AUTOMATION_STATUS").first()
+        if status_setting and status_setting.value and status_setting.value.lower() == "pausada":
+            return {"processed": 0, "results": [], "errors": [], "reason": "automação pausada"}
+
+        if apply_min_interval:
+            try:
+                s_int = self.db.query(Setting).filter(Setting.key == "MIN_INTERVAL_BETWEEN_CONTACTS_SEC").first()
+                min_interval = int(s_int.value) if s_int and s_int.value else 180
+            except Exception:
+                min_interval = 180
+
+            last_sent = self.db.query(Message).filter(
+                Message.status == "enviado",
+                Message.sent_at.isnot(None)
+            ).order_by(Message.sent_at.desc()).first()
+            if last_sent and last_sent.sent_at:
+                remaining = min_interval - (datetime.utcnow() - last_sent.sent_at).total_seconds()
+                if remaining > 0:
+                    return {
+                        "processed": 0,
+                        "results": [],
+                        "errors": [],
+                        "reason": f"intervalo mínimo entre contatos ({int(remaining)}s restantes)",
+                    }
+
+        from app.api.v1.endpoints.automation import get_or_create_system_campaign
+        from app.services.message_generator.generator import MessageGeneratorService
+        from app.services.ai_providers.ai_service import AIService
+
+        system_camp = get_or_create_system_campaign(self.db)
+        waiting_leads = self.db.query(Lead).filter(
+            Lead.status.in_(["novo", "aguardando", "na_fila", "mensagens_geradas"]),
+            Lead.is_eligible == True,
+            Lead.phone.isnot(None)
+        ).order_by(Lead.created_at.asc()).limit(max_leads).all()
+
+        results: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        processed = 0
+
+        for waiting_lead in waiting_leads:
+            try:
+                existing_msgs = self.db.query(Message).filter(Message.lead_id == waiting_lead.id).count()
+                if existing_msgs == 0:
+                    generator = MessageGeneratorService(db=self.db, ai_service=AIService(db=self.db))
+                    try:
+                        generator.generate_for_lead(campaign_id=system_camp.id, lead_id=waiting_lead.id)
+                    except Exception as gen_err:
+                        logger.error(f"Erro ao gerar mensagens para o lead {waiting_lead.id}: {gen_err}")
+                        waiting_lead.status = "erro"
+                        errors.append(f"{waiting_lead.company_name}: {gen_err}")
+                        self.db.commit()
+                        continue
+
+                seq_res = self.send_lead_sequence(lead_id=waiting_lead.id, campaign_id=system_camp.id)
+                results.extend(seq_res)
+                if seq_res and any(r.get("status") == "success" for r in seq_res):
+                    processed += 1
+                    logger.info(f"Lead {waiting_lead.company_name} contatado com sucesso (fila automática).")
+                else:
+                    errors.append(f"{waiting_lead.company_name}: sem envio confirmado")
+            except Exception as lead_err:
+                logger.error(f"Erro ao processar lead {waiting_lead.id} na fila: {lead_err}")
+                errors.append(f"{waiting_lead.company_name}: {lead_err}")
+
+        return {"processed": processed, "results": results, "errors": errors, "reason": "ok"}
+
+    def _touch_automation_heartbeat(self):
+        """Registra que o motor automático executou um ciclo (visível em /automation/status)."""
+        from app.database import SessionLocal
+        from app.models.setting import Setting
+
+        hb_db = SessionLocal()
+        try:
+            hb = hb_db.query(Setting).filter(Setting.key == "AUTOMATION_HEARTBEAT").first()
+            now_iso = datetime.utcnow().isoformat()
+            if hb:
+                hb.value = now_iso
+            else:
+                hb_db.add(Setting(key="AUTOMATION_HEARTBEAT", value=now_iso))
+            hb_db.commit()
+        except Exception as hb_err:
+            hb_db.rollback()
+            logger.debug(f"Não foi possível registrar heartbeat da automação: {hb_err}")
+        finally:
+            hb_db.close()
+
     def dispatch_next_batch(self, max_messages: int = 5) -> List[Dict[str, Any]]:
         """
         Processa mensagens prontas para envio da fila.
         Dispara a sequência completa (3 mensagens) para cada lead elegível.
         Funciona 24/7 via Celery Beat, respeitando horários e dias configurados.
         """
+        self._touch_automation_heartbeat()
         # 0. Verifica se a automação está Pausada
         from app.models.setting import Setting
         status_setting = self.db.query(Setting).filter(Setting.key == "AUTOMATION_STATUS").first()
@@ -334,48 +432,11 @@ class CampaignExecutionEngine:
             if seq_results and any(r.get("status") == "success" for r in seq_results):
                 break
 
-        # 4. Se não há mensagens prontas na fila, busca novos leads aguardando processamento
-        # Se um lead falhar ou não tiver WhatsApp, pula IMEDIATAMENTE para o próximo da fila!
+        # 4. Se não há mensagens prontas na fila, processa leads aguardando
+        # (novo, aguardando, na_fila e mensagens_geradas) com a MESMA rotina do botão manual.
         if not results:
-            from app.api.v1.endpoints.automation import get_or_create_system_campaign
-            system_camp = get_or_create_system_campaign(self.db)
-
-            max_consecutive_skips = 10
-            while max_consecutive_skips > 0:
-                max_consecutive_skips -= 1
-
-                waiting_lead = self.db.query(Lead).filter(
-                    Lead.status.in_(["novo", "aguardando"]),
-                    Lead.is_eligible == True,
-                    Lead.phone.isnot(None)
-                ).order_by(Lead.created_at.asc()).first()
-
-                if not waiting_lead:
-                    break
-
-                from app.services.message_generator.generator import MessageGeneratorService
-                from app.services.ai_providers.ai_service import AIService
-                ai_service = AIService(db=self.db)
-                generator = MessageGeneratorService(db=self.db, ai_service=ai_service)
-                try:
-                    generator.generate_for_lead(campaign_id=system_camp.id, lead_id=waiting_lead.id)
-                    seq_res = self.send_lead_sequence(lead_id=waiting_lead.id, campaign_id=system_camp.id)
-                    results.extend(seq_res)
-
-                    has_success = seq_res and any(r.get("status") == "success" for r in seq_res)
-                    if has_success:
-                        # Lead contatado com sucesso! Respeita o intervalo antes do próximo
-                        logger.info(f"Lead {waiting_lead.company_name} contatado com sucesso via WhatsApp!")
-                        break
-                    else:
-                        # Falhou (ex: telefone fixo ou sem whatsapp) -> pula IMEDIATAMENTE para o próximo
-                        logger.info(f"Lead {waiting_lead.company_name} não possui WhatsApp ou falhou. Pulando imediatamente para o próximo da fila!")
-                        continue
-
-                except Exception as gen_err:
-                    logger.error(f"Erro ao processar lead {waiting_lead.id}: {gen_err}")
-                    waiting_lead.status = "erro"
-                    self.db.commit()
+            queue_result = self.process_waiting_queue(max_leads=1, apply_min_interval=False)
+            results.extend(queue_result.get("results", []))
 
         return results
 

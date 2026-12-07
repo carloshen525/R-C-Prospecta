@@ -41,6 +41,7 @@ export default function AutomacaoPage() {
   const [windowMessage, setWindowMessage] = useState<string>("");
   const [dailySent, setDailySent] = useState<number>(0);
   const [dailyLimit, setDailyLimit] = useState<number>(20);
+  const [engineHeartbeatAge, setEngineHeartbeatAge] = useState<number | null>(null);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(true);
 
   // Prompt states
@@ -103,6 +104,11 @@ export default function AutomacaoPage() {
         setWindowMessage(statusRes.window_message);
         setDailySent(statusRes.sent_today);
         setDailyLimit(statusRes.daily_limit);
+        setEngineHeartbeatAge(
+          typeof statusRes.engine_heartbeat_age_seconds === "number"
+            ? statusRes.engine_heartbeat_age_seconds
+            : null
+        );
       }
       if (promptRes) {
         setPrompt(promptRes.prompt);
@@ -297,6 +303,25 @@ export default function AutomacaoPage() {
                 <span>•</span>
                 <span>
                   Disparos hoje: <strong>{dailySent}</strong> / {dailyLimit} (Máximo 20 leads/dia)
+                </span>
+                <span>•</span>
+                <span
+                  className={
+                    engineHeartbeatAge === null
+                      ? "text-amber-700"
+                      : engineHeartbeatAge <= 180
+                        ? "text-emerald-700"
+                        : "text-red-700"
+                  }
+                >
+                  Motor automático:{" "}
+                  <strong>
+                    {engineHeartbeatAge === null
+                      ? "aguardando 1º ciclo"
+                      : engineHeartbeatAge <= 180
+                        ? `ativo (checagem há ${engineHeartbeatAge}s)`
+                        : `sem sinal há ${Math.floor(engineHeartbeatAge / 60)} min`}
+                  </strong>
                 </span>
               </div>
             </div>
