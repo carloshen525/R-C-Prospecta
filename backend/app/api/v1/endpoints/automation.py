@@ -71,6 +71,31 @@ def set_setting_val(db: Session, key: str, value: Any, category: str = "automati
         s.value = str(value)
     db.commit()
 
+def _start_background_dispatch(max_leads: int, log_tag: str):
+    """Dispara o processamento da fila em segundo plano, sem travar a requisição."""
+    def _run():
+        bg_db = SessionLocal()
+        try:
+            result = CampaignExecutionEngine(db=bg_db).process_waiting_queue(
+                max_leads=max_leads,
+                apply_min_interval=False,
+                use_cycle_lock=False,
+            )
+            logger.info(
+                f"[{log_tag}] leads contatados={result['processed']} "
+                f"motivo={result.get('reason')} erros={result['errors']}"
+            )
+        except Exception as dispatch_err:
+            logger.error(f"[{log_tag}] Erro ao processar fila: {dispatch_err}")
+        finally:
+            bg_db.close()
+
+    threading.Thread(
+        target=_run,
+        name=f"{log_tag}-dispatch",
+        daemon=True,
+    ).start()
+
 def get_or_create_system_campaign(db: Session) -> Campaign:
     camp = db.query(Campaign).first()
     if not camp:
@@ -144,6 +169,10 @@ def toggle_automation_status(payload: StatusToggleRequest, db: Session = Depends
     for c in camps:
         c.status = new_status
     db.commit()
+
+    # Ao reativar, já dispara o próximo lead da fila imediatamente
+    if new_status == "ativa":
+        _start_background_dispatch(max_leads=1, log_tag="REATIVAÇÃO")
 
     return {"status": "success", "automation_status": new_status}
 
@@ -417,28 +446,7 @@ def dispatch_automation_now(db: Session = Depends(get_db)):
 
     # O envio de 3 mensagens por lead leva alguns minutos (IA + intervalos naturais).
     # Executamos em segundo plano para não estourar o timeout do proxy (erro 500).
-    def _run_dispatch_in_background():
-        bg_db = SessionLocal()
-        try:
-            result = CampaignExecutionEngine(db=bg_db).process_waiting_queue(
-                max_leads=5,
-                apply_min_interval=False,
-                use_cycle_lock=False,
-            )
-            logger.info(
-                f"[DISPARO MANUAL] leads contatados={result['processed']} "
-                f"motivo={result.get('reason')} erros={result['errors']}"
-            )
-        except Exception as dispatch_err:
-            logger.error(f"[DISPARO MANUAL] Erro ao processar fila: {dispatch_err}")
-        finally:
-            bg_db.close()
-
-    threading.Thread(
-        target=_run_dispatch_in_background,
-        name="manual-automation-dispatch",
-        daemon=True,
-    ).start()
+    _start_background_dispatch(max_leads=5, log_tag="DISPARO MANUAL")
 
     return {
         "status": "success",
