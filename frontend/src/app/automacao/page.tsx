@@ -42,6 +42,7 @@ export default function AutomacaoPage() {
   const [dailySent, setDailySent] = useState<number>(0);
   const [dailyLimit, setDailyLimit] = useState<number>(20);
   const [engineHeartbeatAge, setEngineHeartbeatAge] = useState<number | null>(null);
+  const [lastCycle, setLastCycle] = useState<any>(null);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(true);
 
   // Prompt states
@@ -109,6 +110,7 @@ export default function AutomacaoPage() {
             ? statusRes.engine_heartbeat_age_seconds
             : null
         );
+        setLastCycle(statusRes.last_cycle || null);
       }
       if (promptRes) {
         setPrompt(promptRes.prompt);
@@ -324,6 +326,15 @@ export default function AutomacaoPage() {
                   </strong>
                 </span>
               </div>
+              {lastCycle?.reason && (
+                <div
+                  className="mt-1 text-[11px] text-slate-600"
+                  title={(lastCycle.details || []).join(" | ")}
+                >
+                  Último ciclo: <strong>{lastCycle.reason}</strong>
+                  {typeof lastCycle.sent === "number" && lastCycle.sent > 0 ? ` (${lastCycle.sent} mensagens)` : ""}
+                </div>
+              )}
             </div>
           </div>
 

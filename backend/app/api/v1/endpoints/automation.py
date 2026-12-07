@@ -1,4 +1,5 @@
 import time
+import json
 import random
 import threading
 from datetime import datetime, date, timedelta
@@ -104,10 +105,17 @@ def get_automation_status(db: Session = Depends(get_db)):
     heartbeat_age = None
     if heartbeat:
         try:
-            from datetime import datetime
             heartbeat_age = int((datetime.utcnow() - datetime.fromisoformat(heartbeat)).total_seconds())
         except Exception:
             heartbeat_age = None
+
+    last_cycle = None
+    last_cycle_raw = get_setting_val(db, "AUTOMATION_LAST_CYCLE", None)
+    if last_cycle_raw:
+        try:
+            last_cycle = json.loads(last_cycle_raw)
+        except Exception:
+            last_cycle = {"reason": str(last_cycle_raw)}
 
     return {
         "status": status,
@@ -117,6 +125,7 @@ def get_automation_status(db: Session = Depends(get_db)):
         "engine_heartbeat": heartbeat,
         "engine_heartbeat_age_seconds": heartbeat_age,
         "engine_running": heartbeat_age is not None and heartbeat_age <= 180,
+        "last_cycle": last_cycle,
         "sent_today": sent_today,
         "daily_limit": daily_limit
     }

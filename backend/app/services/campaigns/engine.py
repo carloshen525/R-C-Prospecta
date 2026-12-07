@@ -1,4 +1,5 @@
 import random
+import json
 import threading
 from datetime import datetime, date, timedelta
 from typing import Optional, Tuple, List, Dict, Any
@@ -421,6 +422,32 @@ class CampaignExecutionEngine:
         finally:
             hb_db.close()
 
+    def _record_last_cycle(self, reason: str, sent: int = 0, details: Optional[List[str]] = None):
+        """Grava o resultado do último ciclo para diagnóstico no painel."""
+        from app.database import SessionLocal
+        from app.models.setting import Setting
+
+        payload = json.dumps({
+            "at": datetime.utcnow().isoformat(),
+            "reason": reason,
+            "sent": sent,
+            "details": (details or [])[:5],
+        }, ensure_ascii=False)
+
+        lc_db = SessionLocal()
+        try:
+            last = lc_db.query(Setting).filter(Setting.key == "AUTOMATION_LAST_CYCLE").first()
+            if last:
+                last.value = payload
+            else:
+                lc_db.add(Setting(key="AUTOMATION_LAST_CYCLE", value=payload))
+            lc_db.commit()
+        except Exception as lc_err:
+            lc_db.rollback()
+            logger.debug(f"Não foi possível registrar o último ciclo da automação: {lc_err}")
+        finally:
+            lc_db.close()
+
     def dispatch_next_batch(self, max_messages: int = 5) -> List[Dict[str, Any]]:
         """
         Processa mensagens prontas para envio da fila.
@@ -433,6 +460,7 @@ class CampaignExecutionEngine:
         status_setting = self.db.query(Setting).filter(Setting.key == "AUTOMATION_STATUS").first()
         if status_setting and status_setting.value and status_setting.value.lower() == "pausada":
             logger.info("Motor de prospecção: automação está PAUSADA pelo usuário.")
+            self._record_last_cycle("automação pausada")
             return []
 
         # 0.1 Recupera follow-ups (partes 2/3) cancelados pelo bug antigo de status
@@ -445,7 +473,19 @@ class CampaignExecutionEngine:
         window_open, window_msg = is_within_sending_window(db=self.db)
         if not window_open:
             logger.info(f"Engine de prospecção em pausa de horário: {window_msg}")
+            self._record_last_cycle(f"Janela fechada: {window_msg}")
             return []
+
+        # 1.1 Confirma que a instância do WhatsApp está conectada antes de processar
+        try:
+            wa_ok, wa_msg, _ = self.evolution_client.check_connection()
+            if not wa_ok:
+                logger.warning(f"Engine de prospecção parada: WhatsApp indisponível -> {wa_msg}")
+                self._record_last_cycle(f"WhatsApp indisponível: {wa_msg}")
+                return []
+        except Exception as wa_err:
+            # Falha na checagem não impede a tentativa de envio; apenas registra.
+            logger.warning(f"Falha ao verificar conexão do WhatsApp: {wa_err}")
 
         now_utc = datetime.utcnow()
 
@@ -468,6 +508,7 @@ class CampaignExecutionEngine:
             if elapsed < min_interval:
                 wait_sec = int(min_interval - elapsed)
                 logger.info(f"Aguardando delay de segurança entre leads: {wait_sec}s restantes (mínimo de {min_interval}s configurado).")
+                self._record_last_cycle(f"Intervalo mínimo entre contatos: faltam {wait_sec}s")
                 return []
 
         # 3. Busca mensagens pendentes agendadas (partes 1, 2 ou 3).
@@ -507,9 +548,17 @@ class CampaignExecutionEngine:
 
         # 4. Se não há mensagens prontas na fila, processa leads aguardando
         # (novo, aguardando, na_fila e mensagens_geradas) com a MESMA rotina do botão manual.
+        queue_errors: List[str] = []
         if not results:
             queue_result = self.process_waiting_queue(max_leads=1, apply_min_interval=False)
             results.extend(queue_result.get("results", []))
+            queue_errors = queue_result.get("errors", [])
+
+        if results:
+            self._record_last_cycle(f"Ciclo concluído ({len(results)} mensagens)", sent=len(results), details=queue_errors)
+        else:
+            reason = queue_errors[0] if queue_errors else "Nenhum lead elegível no momento"
+            self._record_last_cycle(reason, sent=0, details=queue_errors)
 
         return results
 
