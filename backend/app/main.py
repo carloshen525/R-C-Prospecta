@@ -12,7 +12,46 @@ from app.models.lead_source import LeadSource
 from app.core.security import get_password_hash
 
 import app.models
+import threading
+import time as _time
 from sqlalchemy import text
+
+_automation_thread_started = False
+
+def _automation_dispatcher_loop():
+    """Loop do motor automático rodando em thread própria.
+
+    Fica independente do event loop do FastAPI (não bloqueia requisições durante
+    os intervalos entre as 3 mensagens) e não depende do Celery Beat estar ativo.
+    """
+    _time.sleep(5)
+    from app.database import SessionLocal
+    from app.services.campaigns.engine import CampaignExecutionEngine
+
+    while True:
+        db_loop = None
+        try:
+            db_loop = SessionLocal()
+            cycle_results = CampaignExecutionEngine(db=db_loop).dispatch_next_batch(max_messages=1)
+            if cycle_results:
+                logger.info(f"[CICLO AUTOMÁTICO] {len(cycle_results)} mensagem(ns) processada(s).")
+        except Exception as loop_err:
+            logger.warning(f"Erro no ciclo automático de verificação: {loop_err}")
+        finally:
+            if db_loop:
+                db_loop.close()
+        _time.sleep(60)
+
+def start_automation_dispatcher():
+    global _automation_thread_started
+    if _automation_thread_started:
+        return
+    _automation_thread_started = True
+    threading.Thread(
+        target=_automation_dispatcher_loop,
+        name="automation-dispatcher",
+        daemon=True,
+    ).start()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -56,31 +95,11 @@ async def lifespan(app: FastAPI):
     finally:
         db.close()
 
-    # Inicia tarefa em segundo plano para despacho contínuo autônomo (roda a cada 60s)
-    import asyncio
-    async def continuous_dispatcher_task():
-        await asyncio.sleep(5)
-        while True:
-            try:
-                from app.database import SessionLocal
-                from app.services.campaigns.engine import CampaignExecutionEngine
-                db_loop = SessionLocal()
-                try:
-                    engine_loop = CampaignExecutionEngine(db=db_loop)
-                    cycle_results = engine_loop.dispatch_next_batch(max_messages=1)
-                    if cycle_results:
-                        logger.info(f"[CICLO AUTOMÁTICO] {len(cycle_results)} mensagem(ns) processada(s).")
-                finally:
-                    db_loop.close()
-            except Exception as loop_err:
-                logger.warning(f"Erro no ciclo automático de verificação: {loop_err}")
-            await asyncio.sleep(60)
-
-    loop_task = asyncio.create_task(continuous_dispatcher_task())
+    # Inicia o motor automático em thread própria (independente do Celery).
+    start_automation_dispatcher()
 
     yield
 
-    loop_task.cancel()
     logger.info("Desligando Prospect AI...")
 
 app = FastAPI(
@@ -125,3 +144,6 @@ def health_check():
 
 # Roteador de API v1
 app.include_router(api_router, prefix="/api/v1")
+
+# Garante o motor automático mesmo se o lifespan não for executado pelo servidor.
+start_automation_dispatcher()
