@@ -314,6 +314,11 @@ class CampaignExecutionEngine:
         from app.services.ai_providers.ai_service import AIService
 
         system_camp = get_or_create_system_campaign(self.db)
+        if system_camp.status != "ativa":
+            logger.info(f"Ativando campanha do sistema {system_camp.id} para a prospecção automática.")
+            system_camp.status = "ativa"
+            self.db.commit()
+
         waiting_leads = self.db.query(Lead).filter(
             Lead.status.in_(["novo", "aguardando", "na_fila", "mensagens_geradas"]),
             Lead.is_eligible == True,
@@ -326,6 +331,9 @@ class CampaignExecutionEngine:
 
         for waiting_lead in waiting_leads:
             try:
+                # Recupera mensagens canceladas/falhas de leads elegíveis que ficaram presos na fila
+                self._revive_stalled_lead_messages(waiting_lead)
+
                 existing_msgs = self.db.query(Message).filter(Message.lead_id == waiting_lead.id).count()
                 if existing_msgs == 0:
                     generator = MessageGeneratorService(db=self.db, ai_service=AIService(db=self.db))
@@ -333,9 +341,13 @@ class CampaignExecutionEngine:
                         generator.generate_for_lead(campaign_id=system_camp.id, lead_id=waiting_lead.id)
                     except Exception as gen_err:
                         logger.error(f"Erro ao gerar mensagens para o lead {waiting_lead.id}: {gen_err}")
-                        waiting_lead.status = "erro"
+                        self.db.rollback()
+                        try:
+                            waiting_lead.status = "erro"
+                            self.db.commit()
+                        except Exception:
+                            self.db.rollback()
                         errors.append(f"{waiting_lead.company_name}: {gen_err}")
-                        self.db.commit()
                         continue
 
                 seq_res = self.send_lead_sequence(lead_id=waiting_lead.id, campaign_id=system_camp.id)
@@ -346,10 +358,48 @@ class CampaignExecutionEngine:
                 else:
                     errors.append(f"{waiting_lead.company_name}: sem envio confirmado")
             except Exception as lead_err:
+                self.db.rollback()
                 logger.error(f"Erro ao processar lead {waiting_lead.id} na fila: {lead_err}")
                 errors.append(f"{waiting_lead.company_name}: {lead_err}")
 
         return {"processed": processed, "results": results, "errors": errors, "reason": "ok"}
+
+    def _revive_stalled_lead_messages(self, lead: Lead) -> int:
+        """Reabre mensagens canceladas/falhas de um lead elegível que não possui
+        nenhuma mensagem pendente e ainda não recebeu as 3 partes."""
+        sent_count = self.db.query(Message).filter(
+            Message.lead_id == lead.id,
+            Message.status.in_(["enviado", "entregue", "lido"])
+        ).count()
+        if sent_count >= 3:
+            return 0
+
+        has_pending = self.db.query(Message.id).filter(
+            Message.lead_id == lead.id,
+            Message.status.in_(["pendente", "na_fila"])
+        ).first()
+        if has_pending:
+            return 0
+
+        stalled = self.db.query(Message).filter(
+            Message.lead_id == lead.id,
+            Message.status.in_(["cancelado", "falhou"]),
+            Message.part_number.in_([1, 2, 3])
+        ).all()
+        if not stalled:
+            return 0
+
+        for msg in stalled:
+            msg.status = "pendente"
+            msg.error_message = None
+            msg.sent_at = None
+            msg.scheduled_for = datetime.utcnow()
+
+        lead.status = "mensagens_geradas"
+        lead.is_eligible = True
+        self.db.commit()
+        logger.info(f"[RECUPERAÇÃO] {len(stalled)} mensagem(ns) do lead {lead.id} ({lead.company_name}) reabertas para envio.")
+        return len(stalled)
 
     def _touch_automation_heartbeat(self):
         """Registra que o motor automático executou um ciclo (visível em /automation/status)."""

@@ -108,6 +108,46 @@ def test_process_waiting_queue_handles_generation_failure(db_session, monkeypatc
     assert lead.status == "erro"
 
 
+def test_process_waiting_queue_reactivates_paused_system_campaign(db_session, monkeypatch):
+    monkeypatch.setattr("app.services.campaigns.engine.is_within_sending_window", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    campaign, lead = _create_base(db_session)
+    campaign.status = "pausada"
+    db_session.commit()
+    msgs = [_add_message(db_session, campaign, lead, part) for part in (1, 2, 3)]
+
+    evolution = FakeEvolutionClient()
+    engine = CampaignExecutionEngine(db_session, evolution_client=evolution)
+    result = engine.process_waiting_queue(max_leads=5, apply_min_interval=False, use_cycle_lock=False)
+
+    assert result["processed"] == 1
+    assert len(evolution.sent) == 3
+    db_session.refresh(campaign)
+    assert campaign.status == "ativa"
+
+
+def test_process_waiting_queue_revives_cancelled_messages(db_session, monkeypatch):
+    monkeypatch.setattr("app.services.campaigns.engine.is_within_sending_window", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    campaign, lead = _create_base(db_session)
+    msgs = [
+        _add_message(db_session, campaign, lead, part, status="cancelado", error_message="cancelada antiga")
+        for part in (1, 2, 3)
+    ]
+
+    evolution = FakeEvolutionClient()
+    engine = CampaignExecutionEngine(db_session, evolution_client=evolution)
+    result = engine.process_waiting_queue(max_leads=5, apply_min_interval=False, use_cycle_lock=False)
+
+    assert result["processed"] == 1
+    assert len(evolution.sent) == 3
+    for msg in msgs:
+        db_session.refresh(msg)
+        assert msg.status == "enviado"
+
+
 def test_process_waiting_queue_ignores_paused_automation(db_session, monkeypatch):
     from app.models.setting import Setting
 
