@@ -1,4 +1,5 @@
 import random
+import threading
 from datetime import datetime, date, timedelta
 from typing import Optional, Tuple, List, Dict, Any
 from sqlalchemy.orm import Session
@@ -24,6 +25,9 @@ from app.core.exceptions import (
     EvolutionAPIException
 )
 from app.core.logging import logger
+
+# Evita que o motor automático e o disparo manual processem a fila ao mesmo tempo.
+_queue_cycle_lock = threading.Lock()
 
 class CampaignExecutionEngine:
     def __init__(self, db: Session, evolution_client: Optional[EvolutionAPIClient] = None):
@@ -255,10 +259,29 @@ class CampaignExecutionEngine:
         self,
         max_leads: int = 5,
         apply_min_interval: bool = True,
+        use_cycle_lock: bool = True,
     ) -> Dict[str, Any]:
         """Processa leads aguardando na fila: gera as mensagens quando necessário
         e dispara a sequência completa. É a MESMA rotina usada pelo botão manual
         e pelo motor automático, evitando divergência de comportamento."""
+        # O botão manual do usuário pode rodar em paralelo ao ciclo automático;
+        # os ciclos automáticos é que não devem se sobrepor.
+        if not use_cycle_lock:
+            return self._process_waiting_queue_locked(max_leads=max_leads, apply_min_interval=apply_min_interval)
+
+        if not _queue_cycle_lock.acquire(blocking=False):
+            logger.info("Fila de prospecção já está sendo processada por outro ciclo.")
+            return {"processed": 0, "results": [], "errors": [], "reason": "fila já está sendo processada"}
+        try:
+            return self._process_waiting_queue_locked(max_leads=max_leads, apply_min_interval=apply_min_interval)
+        finally:
+            _queue_cycle_lock.release()
+
+    def _process_waiting_queue_locked(
+        self,
+        max_leads: int = 5,
+        apply_min_interval: bool = True,
+    ) -> Dict[str, Any]:
         from app.models.setting import Setting
 
         status_setting = self.db.query(Setting).filter(Setting.key == "AUTOMATION_STATUS").first()

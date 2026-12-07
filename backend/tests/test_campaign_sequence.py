@@ -86,6 +86,28 @@ def test_process_waiting_queue_sends_lead_with_generated_messages(db_session, mo
     assert lead.status == "contatado"
 
 
+def test_process_waiting_queue_handles_generation_failure(db_session, monkeypatch):
+    monkeypatch.setattr("app.services.campaigns.engine.is_within_sending_window", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(
+        "app.services.message_generator.generator.MessageGeneratorService.generate_for_lead",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("falha de IA")),
+    )
+
+    campaign, lead = _create_base(db_session)
+    lead.status = "novo"
+    db_session.commit()
+
+    evolution = FakeEvolutionClient()
+    engine = CampaignExecutionEngine(db_session, evolution_client=evolution)
+    result = engine.process_waiting_queue(max_leads=5, apply_min_interval=False, use_cycle_lock=False)
+
+    assert result["processed"] == 0
+    assert result["errors"]
+    assert len(evolution.sent) == 0
+    db_session.refresh(lead)
+    assert lead.status == "erro"
+
+
 def test_process_waiting_queue_ignores_paused_automation(db_session, monkeypatch):
     from app.models.setting import Setting
 

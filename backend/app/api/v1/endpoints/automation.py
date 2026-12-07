@@ -1,5 +1,6 @@
 import time
 import random
+import threading
 from datetime import datetime, date, timedelta
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
@@ -405,21 +406,35 @@ def dispatch_automation_now(db: Session = Depends(get_db)):
             detail="A automação está PAUSADA. Ative a automação para disparar mensagens."
         )
 
-    engine = CampaignExecutionEngine(db=db)
-    result = engine.process_waiting_queue(max_leads=5, apply_min_interval=False)
+    # O envio de 3 mensagens por lead leva alguns minutos (IA + intervalos naturais).
+    # Executamos em segundo plano para não estourar o timeout do proxy (erro 500).
+    def _run_dispatch_in_background():
+        bg_db = SessionLocal()
+        try:
+            result = CampaignExecutionEngine(db=bg_db).process_waiting_queue(
+                max_leads=5,
+                apply_min_interval=False,
+                use_cycle_lock=False,
+            )
+            logger.info(
+                f"[DISPARO MANUAL] leads contatados={result['processed']} "
+                f"motivo={result.get('reason')} erros={result['errors']}"
+            )
+        except Exception as dispatch_err:
+            logger.error(f"[DISPARO MANUAL] Erro ao processar fila: {dispatch_err}")
+        finally:
+            bg_db.close()
 
-    if not result["results"] and not result["errors"]:
-        return {
-            "status": "idle",
-            "message": "Nenhum lead com telefone válido aguardando na fila de automação.",
-            "dispatched_count": 0
-        }
+    threading.Thread(
+        target=_run_dispatch_in_background,
+        name="manual-automation-dispatch",
+        daemon=True,
+    ).start()
 
     return {
         "status": "success",
-        "message": f"Processamento concluído. {result['processed']} lead(s) contatados com sequência de 3 mensagens.",
-        "dispatched_count": result["processed"],
-        "errors": result["errors"]
+        "message": "Disparo iniciado em segundo plano. As mensagens serão enviadas em sequência; acompanhe pela fila.",
+        "dispatched_count": 0
     }
 
 @router.get("/history")
