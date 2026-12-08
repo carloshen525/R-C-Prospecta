@@ -13,9 +13,12 @@ def dispatch_scheduled_campaign_messages():
     try:
         engine = CampaignExecutionEngine(db=db)
         results = engine.dispatch_next_batch(max_messages=10)
-        if results:
-            logger.info(f"Fila processou {len(results)} mensagens no ciclo atual.")
-        return {"processed": len(results), "details": results}
+        sent_count = sum(result.get("status") == "success" for result in results)
+        if sent_count:
+            logger.info(f"Fila enviou {sent_count} mensagem(ns) no ciclo atual.")
+        elif results:
+            logger.info(f"Ciclo sem envio confirmado: {results[0]}")
+        return {"processed": sent_count, "details": results}
     except Exception as e:
         logger.error(f"Erro ao disparar mensagens agendadas: {e}")
         return {"error": str(e)}

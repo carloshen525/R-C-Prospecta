@@ -261,6 +261,7 @@ class CampaignExecutionEngine:
         max_leads: int = 5,
         apply_min_interval: bool = True,
         use_cycle_lock: bool = True,
+        stop_after_first_success: bool = False,
     ) -> Dict[str, Any]:
         """Processa leads aguardando na fila: gera as mensagens quando necessário
         e dispara a sequência completa. É a MESMA rotina usada pelo botão manual
@@ -268,13 +269,21 @@ class CampaignExecutionEngine:
         # O botão manual do usuário pode rodar em paralelo ao ciclo automático;
         # os ciclos automáticos é que não devem se sobrepor.
         if not use_cycle_lock:
-            return self._process_waiting_queue_locked(max_leads=max_leads, apply_min_interval=apply_min_interval)
+            return self._process_waiting_queue_locked(
+                max_leads=max_leads,
+                apply_min_interval=apply_min_interval,
+                stop_after_first_success=stop_after_first_success,
+            )
 
         if not _queue_cycle_lock.acquire(blocking=False):
             logger.info("Fila de prospecção já está sendo processada por outro ciclo.")
             return {"processed": 0, "results": [], "errors": [], "reason": "fila já está sendo processada"}
         try:
-            return self._process_waiting_queue_locked(max_leads=max_leads, apply_min_interval=apply_min_interval)
+            return self._process_waiting_queue_locked(
+                max_leads=max_leads,
+                apply_min_interval=apply_min_interval,
+                stop_after_first_success=stop_after_first_success,
+            )
         finally:
             _queue_cycle_lock.release()
 
@@ -282,6 +291,7 @@ class CampaignExecutionEngine:
         self,
         max_leads: int = 5,
         apply_min_interval: bool = True,
+        stop_after_first_success: bool = False,
     ) -> Dict[str, Any]:
         from app.models.setting import Setting
 
@@ -356,6 +366,8 @@ class CampaignExecutionEngine:
                 if seq_res and any(r.get("status") == "success" for r in seq_res):
                     processed += 1
                     logger.info(f"Lead {waiting_lead.company_name} contatado com sucesso (fila automática).")
+                    if stop_after_first_success:
+                        break
                 else:
                     errors.append(f"{waiting_lead.company_name}: sem envio confirmado")
             except Exception as lead_err:
@@ -366,27 +378,39 @@ class CampaignExecutionEngine:
         return {"processed": processed, "results": results, "errors": errors, "reason": "ok"}
 
     def _revive_stalled_lead_messages(self, lead: Lead) -> int:
-        """Reabre mensagens canceladas/falhas de um lead elegível que não possui
-        nenhuma mensagem pendente e ainda não recebeu as 3 partes."""
-        sent_count = self.db.query(Message).filter(
-            Message.lead_id == lead.id,
-            Message.status.in_(["enviado", "entregue", "lido"])
-        ).count()
-        if sent_count >= 3:
+        """Reabre mensagens sem envio de leads elegíveis, inclusive antecessoras
+        falhas/canceladas quando uma parte posterior ainda está pendente."""
+        sent_parts = {
+            part_number
+            for (part_number,) in self.db.query(Message.part_number).filter(
+                Message.lead_id == lead.id,
+                Message.status.in_(("enviado", "entregue", "lido")),
+            ).all()
+        }
+        if len(sent_parts) >= 3:
             return 0
 
-        has_pending = self.db.query(Message.id).filter(
+        pending = self.db.query(Message).filter(
             Message.lead_id == lead.id,
-            Message.status.in_(["pendente", "na_fila"])
-        ).first()
-        if has_pending:
-            return 0
-
-        stalled = self.db.query(Message).filter(
-            Message.lead_id == lead.id,
-            Message.status.in_(["cancelado", "falhou"]),
-            Message.part_number.in_([1, 2, 3])
+            Message.status.in_(("pendente", "na_fila")),
         ).all()
+
+        next_part = next((part for part in (1, 2, 3) if part not in sent_parts), None)
+        if next_part is None:
+            return 0
+
+        has_later_pending = any(msg.part_number > next_part for msg in pending)
+        if pending and not has_later_pending:
+            return 0
+
+        stalled_query = self.db.query(Message).filter(
+            Message.lead_id == lead.id,
+            Message.status.in_(("cancelado", "falhou")),
+            Message.part_number.in_([1, 2, 3]),
+        )
+        if pending:
+            stalled_query = stalled_query.filter(Message.part_number == next_part)
+        stalled = stalled_query.all()
         if not stalled:
             return 0
 
@@ -549,13 +573,30 @@ class CampaignExecutionEngine:
         # 4. Se não há mensagens prontas na fila, processa leads aguardando
         # (novo, aguardando, na_fila e mensagens_geradas) com a MESMA rotina do botão manual.
         queue_errors: List[str] = []
-        if not results:
-            queue_result = self.process_waiting_queue(max_leads=1, apply_min_interval=False)
+        if not results or all(result.get("status") == "skipped" for result in results):
+            queue_result = self.process_waiting_queue(
+                max_leads=10,
+                apply_min_interval=False,
+                stop_after_first_success=True,
+            )
             results.extend(queue_result.get("results", []))
             queue_errors = queue_result.get("errors", [])
 
-        if results:
-            self._record_last_cycle(f"Ciclo concluído ({len(results)} mensagens)", sent=len(results), details=queue_errors)
+        successful_results = [result for result in results if result.get("status") == "success"]
+        if successful_results:
+            self._record_last_cycle(
+                f"Ciclo enviou {len(successful_results)} mensagem(ns)",
+                sent=len(successful_results),
+                details=queue_errors,
+            )
+        elif results:
+            reason = (
+                results[0].get("message")
+                or results[0].get("reason")
+                or results[0].get("error")
+                or "Nenhuma mensagem confirmada"
+            )
+            self._record_last_cycle(f"Nenhum envio: {reason}", sent=0, details=queue_errors)
         else:
             reason = queue_errors[0] if queue_errors else "Nenhum lead elegível no momento"
             self._record_last_cycle(reason, sent=0, details=queue_errors)

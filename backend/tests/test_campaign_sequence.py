@@ -148,6 +148,67 @@ def test_process_waiting_queue_revives_cancelled_messages(db_session, monkeypatc
         assert msg.status == "enviado"
 
 
+def test_process_waiting_queue_revives_failed_predecessor_with_later_part_pending(db_session, monkeypatch):
+    monkeypatch.setattr("app.services.campaigns.engine.is_within_sending_window", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    campaign, lead = _create_base(db_session)
+    msg1 = _add_message(db_session, campaign, lead, 1, status="enviado")
+    msg1.sent_at = datetime.utcnow()
+    msg2 = _add_message(db_session, campaign, lead, 2, status="falhou", error_message="falha temporária")
+    msg3 = _add_message(db_session, campaign, lead, 3, status="pendente")
+    db_session.commit()
+
+    evolution = FakeEvolutionClient()
+    engine = CampaignExecutionEngine(db_session, evolution_client=evolution)
+    result = engine.process_waiting_queue(max_leads=5, apply_min_interval=False, use_cycle_lock=False)
+
+    assert result["processed"] == 1
+    assert len(evolution.sent) == 2
+    for msg in (msg1, msg2, msg3):
+        db_session.refresh(msg)
+    assert msg1.status == "enviado"
+    assert msg2.status == "enviado"
+    assert msg3.status == "enviado"
+
+
+def test_process_waiting_queue_moves_past_orphaned_followup(db_session, monkeypatch):
+    monkeypatch.setattr("app.services.campaigns.engine.is_within_sending_window", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    campaign, orphaned_lead = _create_base(db_session)
+    first_part = _add_message(db_session, campaign, orphaned_lead, 1, status="enviado")
+    first_part.sent_at = datetime.utcnow()
+    orphaned_followup = _add_message(db_session, campaign, orphaned_lead, 3, status="pendente")
+
+    next_lead = Lead(
+        company_name="Clínica seguinte",
+        phone="+5516999990001",
+        status="mensagens_geradas",
+        is_eligible=True,
+    )
+    db_session.add(next_lead)
+    db_session.commit()
+    next_messages = [_add_message(db_session, campaign, next_lead, part) for part in (1, 2, 3)]
+
+    evolution = FakeEvolutionClient()
+    engine = CampaignExecutionEngine(db_session, evolution_client=evolution)
+    result = engine.process_waiting_queue(
+        max_leads=5,
+        apply_min_interval=False,
+        use_cycle_lock=False,
+        stop_after_first_success=True,
+    )
+
+    assert result["processed"] == 1
+    assert len(evolution.sent) == 3
+    db_session.refresh(orphaned_followup)
+    assert orphaned_followup.status == "pendente"
+    for msg in next_messages:
+        db_session.refresh(msg)
+        assert msg.status == "enviado"
+
+
 def test_process_waiting_queue_ignores_paused_automation(db_session, monkeypatch):
     from app.models.setting import Setting
 
