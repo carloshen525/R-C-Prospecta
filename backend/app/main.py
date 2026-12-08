@@ -12,46 +12,7 @@ from app.models.lead_source import LeadSource
 from app.core.security import get_password_hash
 
 import app.models
-import threading
-import time as _time
 from sqlalchemy import text
-
-_automation_thread_started = False
-
-def _automation_dispatcher_loop():
-    """Loop do motor automático rodando em thread própria.
-
-    Fica independente do event loop do FastAPI (não bloqueia requisições durante
-    os intervalos entre as 3 mensagens) e não depende do Celery Beat estar ativo.
-    """
-    _time.sleep(5)
-    from app.database import SessionLocal
-    from app.services.campaigns.engine import CampaignExecutionEngine
-
-    while True:
-        db_loop = None
-        try:
-            db_loop = SessionLocal()
-            cycle_results = CampaignExecutionEngine(db=db_loop).dispatch_next_batch(max_messages=1)
-            if cycle_results:
-                logger.info(f"[CICLO AUTOMÁTICO] {len(cycle_results)} mensagem(ns) processada(s).")
-        except Exception as loop_err:
-            logger.warning(f"Erro no ciclo automático de verificação: {loop_err}")
-        finally:
-            if db_loop:
-                db_loop.close()
-        _time.sleep(60)
-
-def start_automation_dispatcher():
-    global _automation_thread_started
-    if _automation_thread_started:
-        return
-    _automation_thread_started = True
-    threading.Thread(
-        target=_automation_dispatcher_loop,
-        name="automation-dispatcher",
-        daemon=True,
-    ).start()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -94,9 +55,6 @@ async def lifespan(app: FastAPI):
         logger.error(f"Erro no bootstrap inicial: {e}")
     finally:
         db.close()
-
-    # Inicia o motor automático em thread própria (independente do Celery).
-    start_automation_dispatcher()
 
     yield
 
@@ -144,6 +102,3 @@ def health_check():
 
 # Roteador de API v1
 app.include_router(api_router, prefix="/api/v1")
-
-# Garante o motor automático mesmo se o lifespan não for executado pelo servidor.
-start_automation_dispatcher()

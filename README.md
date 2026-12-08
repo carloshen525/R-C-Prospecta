@@ -108,11 +108,11 @@ git push -u origin main
 O extrator do Google Maps (Playwright/Chromium) foi pensado para rodar **apenas no seu computador**.
 
 1. Na sua máquina, dê **duplo clique** em `iniciar-extrator-local.bat` (Windows).
-   Ele sobe Postgres, Redis, backend, worker e frontend com o extrator habilitado e abre
+   Ele sobe Postgres, Redis, backend, worker, agendador Celery Beat e frontend com o extrator habilitado e abre
    `http://localhost:3000/extrator`. Para parar, use `parar-extrator-local.bat`.
    Equivalente manual:
    ```bash
-   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build postgres redis backend celery_worker frontend
+   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build postgres redis backend celery_worker celery_beat frontend
    ```
    O overlay `docker-compose.local.yml` usa `EXTRACTOR_ENABLED=true` e instala o Chromium
    (`INSTALL_EXTRACTOR=true`), além de expor as portas 3000/8000. Na nuvem, mantenha

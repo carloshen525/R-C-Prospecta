@@ -49,11 +49,11 @@ goto docker_wait
 :docker_ready
 echo Docker pronto.
 echo.
-echo Subindo Postgres, Redis, backend, worker e frontend...
+echo Subindo Postgres, Redis, backend, worker, agendador e frontend...
 echo O primeiro build instala o Chromium e pode demorar alguns minutos.
 echo.
 
-docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build postgres redis backend celery_worker frontend
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build postgres redis backend celery_worker celery_beat frontend
 if errorlevel 1 (
   echo.
   echo [ERRO] Falha ao iniciar os containers. Veja as mensagens acima.
