@@ -1,25 +1,114 @@
 import re
+import unicodedata
 import urllib.parse
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 from app.core.logging import logger
+
+
+# Sinônimos por segmento para ampliar a cobertura de buscas no Google Maps
+SEGMENT_SYNONYMS = {
+    "guincho": ["reboque", "auto socorro", "guincho e reboque"],
+    "guinchos": ["guincho", "reboque", "auto socorro"],
+    "dentista": ["odontologia", "clinica odontologica", "consultorio odontologico"],
+    "advogado": ["advocacia", "escritorio de advocacia"],
+    "encanador": ["hidraulica", "desentupimento"],
+    "eletricista": ["eletrica", "eletricista 24 horas"],
+    "mecanico": ["oficina mecanica", "auto center"],
+    "manicure": ["nail designer", "salao de unhas"],
+    "salao de beleza": ["salao de cabelo", "cabeleireiro"],
+    "pizzaria": ["pizza", "delivery de pizza"],
+    "academia": ["crossfit", "musculacao"],
+    "imobiliaria": ["imoveis", "corretor de imoveis"],
+    "contador": ["contabilidade", "escritorio de contabilidade"],
+    "marceneiro": ["marcenaria", "moveis planejados"],
+    "vidracaria": ["vidracaria", "vidros"],
+    "chaveiro": ["chaveiro 24 horas", "abertura de porta"],
+    "borracharia": ["pneu", "loja de pneus"],
+    "lava jato": ["lavagem de carros", "estetica automotiva"],
+    "pet shop": ["petshop", "banho e tosa"],
+    "clinica": ["clinica medica", "consultorio"],
+}
+
+
+def _strip_accents(value: str) -> str:
+    try:
+        return "".join(
+            ch for ch in unicodedata.normalize("NFD", value or "") if unicodedata.category(ch) != "Mn"
+        )
+    except Exception:
+        return value or ""
 
 
 class GoogleMapsScraperAdapter:
     """
     Adaptador de extração via navegador web (Playwright Headless Chromium).
-    Navega pelo Google Maps público, rola o feed lateral de empresas e extrai
-    fichas reais de estabelecimentos (nome, telefone, endereço, site e avaliações).
 
-    Estratégia: coleta os links (href) dos resultados no feed e abre cada ficha
-    diretamente. Isso evita o problema de o painel de resultados ser substituído
-    pela ficha ao clicar no primeiro card (o que interrompia a coleta).
+    Estratégia:
+    1. Rola o feed do Google Maps e coleta os links (href) dos resultados.
+    2. Executa variações de busca (cidade sem estado/país, sinônimos do segmento,
+       modificadores como "24 horas", "perto de", plural etc.) para contornar o
+       limite de ~20 resultados por consulta do Google Maps ("visualização limitada").
+    3. Deduplica os estabelecimentos e abre cada ficha diretamente para extrair
+       telefone, endereço, site, avaliação, categoria, horário e descrição.
     """
 
     GOOGLE_MAPS_BASE = "https://www.google.com"
 
     def __init__(self, headless: bool = True):
         self.headless = headless
+
+    def _build_queries(self, segment: str, city: str, state: str, country: str) -> List[str]:
+        s = (segment or "").strip()
+        c = (city or "").strip()
+        st = (state or "").strip()
+        co = (country or "").strip()
+
+        queries: List[str] = []
+        seen = set()
+
+        def add(q: str):
+            clean = re.sub(r"\s+", " ", q).strip()
+            key = clean.lower()
+            if clean and key not in seen:
+                seen.add(key)
+                queries.append(clean)
+
+        add(f"{s} {c} {st} {co}")
+        add(f"{s} {c} {st}")
+        add(f"{s} {c}")
+        add(f"{s} em {c}")
+        if s and not s.lower().endswith("s"):
+            add(f"{s}s {c}")
+        add(f"{s} 24 horas {c}")
+        add(f"{s} 24h {c}")
+        add(f"{s} perto de {c}")
+        add(f"{s} {c} e regiao")
+        add(f"{s} urgente {c}")
+        add(f"{s} {c} centro")
+
+        syn_key = _strip_accents(s).lower().strip()
+        for syn in SEGMENT_SYNONYMS.get(syn_key, []):
+            add(f"{syn} {c} {st}")
+            add(f"{syn} {c}")
+
+        return queries
+
+    @staticmethod
+    def _place_key(href: str, name: str) -> str:
+        """Chave estável para deduplicar um estabelecimento entre consultas."""
+        try:
+            # Place ID do Google Maps (ex.: 0x...:0x...) presente no data=
+            match = re.search(r"!1s(0x[0-9a-fA-F]+:0x[0-9a-fA-F]+)", href or "")
+            if match:
+                return match.group(1).lower()
+        except Exception:
+            pass
+        if name:
+            norm = re.sub(r"[^a-z0-9]", "", _strip_accents(name).lower())
+            if norm:
+                return f"name:{norm}"
+        return f"url:{(href or '').split('?')[0]}"
 
     def search(
         self,
@@ -29,13 +118,14 @@ class GoogleMapsScraperAdapter:
         country: str = "Brasil",
         limit: int = 20
     ) -> List[Dict[str, Any]]:
-        location_parts = [p.strip() for p in [city, state, country] if p and p.strip()]
-        full_query = f"{segment} {' '.join(location_parts)}".strip()
-        encoded_query = urllib.parse.quote(full_query)
-        maps_url = f"{self.GOOGLE_MAPS_BASE}/maps/search/{encoded_query}?hl=pt-BR"
-
-        logger.info(f"[GoogleMapsScraper] Iniciando extração via Chromium para: '{full_query}' (limite={limit})")
+        queries = self._build_queries(segment, city, state, country)
+        logger.info(
+            f"[GoogleMapsScraper] Iniciando extração via Chromium para '{segment}' em {city}-{state} "
+            f"(limite={limit}, {len(queries)} consultas)"
+        )
         results: List[Dict[str, Any]] = []
+        collected: List[Tuple[str, str]] = []
+        seen_keys = set()
 
         try:
             from playwright.sync_api import sync_playwright
@@ -65,41 +155,44 @@ class GoogleMapsScraperAdapter:
                 )
                 page = context.new_page()
 
-                try:
-                    page.goto(maps_url, wait_until="domcontentloaded", timeout=35000)
-                except Exception as e:
-                    logger.warning(f"[GoogleMapsScraper] Timeout ao carregar página: {e}")
-
-                self._accept_consent(page)
-
-                # Aguarda o feed de resultados ou uma ficha única (busca muito específica)
-                try:
-                    page.wait_for_selector('div[role="feed"], a.hfpxzc, h1', timeout=20000)
-                except Exception as e:
-                    logger.warning(f"[GoogleMapsScraper] Resultados não apareceram para '{full_query}': {e}")
-                    browser.close()
-                    return results
-
-                page.wait_for_timeout(1500)
-
-                links: List[tuple] = []
-
-                has_feed = page.locator('div[role="feed"]').count() > 0 or page.locator("a.hfpxzc").count() > 0
-                if has_feed:
-                    links = self._collect_result_links(page, limit)
-                else:
-                    # Página abriu direto em um estabelecimento
-                    single_name = self._safe_text(page, "h1")
-                    if single_name:
-                        links = [(single_name, page.url)]
-
-                logger.info(f"[GoogleMapsScraper] Coletados {len(links)} link(s) de estabelecimentos no feed.")
-
-                # Abre cada ficha em uma página dedicada para extrair os detalhes completos
-                detail_page = context.new_page()
-                for idx, (fallback_name, href) in enumerate(links):
-                    if len(results) >= limit:
+                for query in queries:
+                    if len(collected) >= limit:
                         break
+                    encoded_query = urllib.parse.quote(query)
+                    maps_url = f"{self.GOOGLE_MAPS_BASE}/maps/search/{encoded_query}?hl=pt-BR"
+                    try:
+                        page.goto(maps_url, wait_until="domcontentloaded", timeout=35000)
+                        self._accept_consent(page)
+                        try:
+                            page.wait_for_selector('div[role="feed"], a.hfpxzc, h1', timeout=18000)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(1200)
+
+                        before = len(collected)
+                        has_feed = page.locator('div[role="feed"]').count() > 0 or page.locator("a.hfpxzc").count() > 0
+                        if has_feed:
+                            self._collect_links_into(page, limit, collected, seen_keys)
+                        else:
+                            single_name = self._safe_text(page, "h1")
+                            if single_name:
+                                key = self._place_key(page.url, single_name)
+                                if key not in seen_keys:
+                                    seen_keys.add(key)
+                                    collected.append((single_name, page.url))
+                        logger.info(
+                            f"[GoogleMapsScraper] Busca '{query}': +{len(collected) - before} novos "
+                            f"(total {len(collected)}/{limit})"
+                        )
+                    except Exception as query_err:
+                        logger.warning(f"[GoogleMapsScraper] Falha na busca '{query}': {query_err}")
+                        continue
+
+                logger.info(f"[GoogleMapsScraper] Total de estabelecimentos únicos coletados: {len(collected)}")
+
+                # Abre cada ficha em página dedicada para extrair os detalhes completos
+                detail_page = context.new_page()
+                for idx, (fallback_name, href) in enumerate(collected[:limit]):
                     try:
                         item = self._extract_place_details(
                             detail_page,
@@ -113,7 +206,7 @@ class GoogleMapsScraperAdapter:
                         if item and item.get("company_name"):
                             results.append(item)
                             logger.info(
-                                f"[GoogleMapsScraper] Extraído [{len(results)}/{min(len(links), limit)}]: "
+                                f"[GoogleMapsScraper] Extraído [{len(results)}/{min(len(collected), limit)}]: "
                                 f"{item['company_name']} | Tel: {item.get('phone')} | Site: {item.get('website')}"
                             )
                     except Exception as card_err:
@@ -152,10 +245,15 @@ class GoogleMapsScraperAdapter:
             except Exception:
                 continue
 
-    def _collect_result_links(self, page, limit: int) -> List[tuple]:
-        """Rola o feed até carregar os links desejados e retorna [(nome, url), ...]."""
-        collected: List[tuple] = []
-        seen = set()
+    def _collect_links_into(
+        self,
+        page,
+        limit: int,
+        collected: List[Tuple[str, str]],
+        seen_keys: set,
+    ):
+        """Rola o feed da consulta atual e adiciona links únicos em `collected`."""
+        before = len(collected)
 
         def _harvest():
             try:
@@ -172,11 +270,11 @@ class GoogleMapsScraperAdapter:
                     if not href:
                         continue
                     full_url = urllib.parse.urljoin(self.GOOGLE_MAPS_BASE, href)
-                    key = full_url.split("?")[0]
-                    if key in seen:
-                        continue
                     name = (card.get_attribute("aria-label") or "").strip()
-                    seen.add(key)
+                    key = self._place_key(full_url, name)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
                     collected.append((name, full_url))
                 except Exception:
                     continue
@@ -184,10 +282,13 @@ class GoogleMapsScraperAdapter:
         _harvest()
         last_cards_count = -1
         no_growth = 0
-        max_attempts = max(25, min(150, limit * 3))
+        max_attempts = 20
 
         for attempt in range(max_attempts):
             if len(collected) >= limit:
+                break
+            # Se esta consulta já rendeu bastante e está sem crescer, avança para a próxima
+            if no_growth >= 2 and (len(collected) - before) >= 16:
                 break
 
             feed = page.locator('div[role="feed"]')
@@ -204,7 +305,7 @@ class GoogleMapsScraperAdapter:
                 except Exception:
                     pass
 
-            page.wait_for_timeout(1800)
+            page.wait_for_timeout(1700)
             _harvest()
 
             try:
@@ -231,20 +332,13 @@ class GoogleMapsScraperAdapter:
                 pass
 
             if no_growth >= 3:
-                # Última tentativa forçada de rolagem
                 try:
                     page.mouse.wheel(0, 5000)
                 except Exception:
                     pass
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(1800)
                 _harvest()
-                if len(collected) < limit:
-                    break
-
-            if attempt > 8 and len(collected) >= 30 and no_growth >= 2:
                 break
-
-        return collected[:limit]
 
     @staticmethod
     def _safe_text(page, selector: str) -> Optional[str]:
