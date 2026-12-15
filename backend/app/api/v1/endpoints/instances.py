@@ -31,13 +31,36 @@ def _user_defaults(db: Session) -> dict:
 
 def _refresh_status(instance: WhatsAppInstance, db: Session) -> str:
     defaults = _user_defaults(db)
-    client = EvolutionAPIClient(
-        base_url=instance.api_url or defaults["url"],
-        api_key=instance.api_key or defaults["key"],
-        instance_name=instance.instance_name,
-    )
-    ok, _, _ = client.check_connection()
-    instance.status = "conectado" if ok else "desconectado"
+    default_url = (defaults["url"] or "").strip().rstrip("/")
+    default_key = (defaults["key"] or "").strip()
+    inst_url = (instance.api_url or "").strip().rstrip("/")
+    inst_key = (instance.api_key or "").strip()
+
+    candidates = []
+    if inst_url and inst_key:
+        candidates.append((inst_url, inst_key))
+    if default_url and default_key and (default_url, default_key) not in candidates:
+        candidates.append((default_url, default_key))
+
+    connected = False
+    used = (inst_url, inst_key)
+    for cand_url, cand_key in candidates:
+        client = EvolutionAPIClient(
+            base_url=cand_url,
+            api_key=cand_key,
+            instance_name=instance.instance_name,
+        )
+        ok, _, _ = client.check_connection()
+        used = (cand_url, cand_key)
+        if ok:
+            connected = True
+            break
+
+    if connected and used != (inst_url, inst_key):
+        instance.api_url = used[0] or None
+        instance.api_key = used[1] or None
+
+    instance.status = "conectado" if connected else "desconectado"
     db.commit()
     return instance.status
 
@@ -160,15 +183,38 @@ def get_instance_qrcode(instance_id: int, db: Session = Depends(get_db), current
     if not instance:
         raise HTTPException(status_code=404, detail="Instância não encontrada")
     defaults = _user_defaults(db)
-    base_url = (instance.api_url or defaults["url"] or "").strip().rstrip("/")
-    api_key = (instance.api_key or defaults["key"] or "").strip()
-    if not base_url or not api_key:
+    default_url = (defaults["url"] or "").strip().rstrip("/")
+    default_key = (defaults["key"] or "").strip()
+    inst_url = (instance.api_url or "").strip().rstrip("/")
+    inst_key = (instance.api_key or "").strip()
+
+    candidates = []
+    if inst_url and inst_key:
+        candidates.append((inst_url, inst_key))
+    if default_url and default_key and (default_url, default_key) not in candidates:
+        candidates.append((default_url, default_key))
+    if not candidates:
         raise HTTPException(status_code=400, detail="Configure a URL e API Key da Evolution nas Configurações antes de conectar.")
 
-    client = EvolutionAPIClient(base_url=base_url, api_key=api_key, instance_name=instance.instance_name)
-    success, kind, message, data = client.ensure_instance_and_get_qr()
+    success = False
+    kind = "error"
+    message = "Não foi possível conectar à Evolution API."
+    data = {}
+    used_config = candidates[0]
+    for cand_url, cand_key in candidates:
+        client = EvolutionAPIClient(base_url=cand_url, api_key=cand_key, instance_name=instance.instance_name)
+        success, kind, message, data = client.ensure_instance_and_get_qr()
+        used_config = (cand_url, cand_key)
+        if success:
+            break
+
     if not success:
         raise HTTPException(status_code=400, detail=message)
+
+    # Se a configuração das Configurações funcionou e a da instância estava errada, corrige o registro
+    if used_config != (inst_url, inst_key):
+        instance.api_url = used_config[0] or None
+        instance.api_key = used_config[1] or None
 
     if kind == "connected":
         instance.status = "conectado"
