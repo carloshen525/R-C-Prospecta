@@ -24,5 +24,8 @@ EXTRACTION_FILE_ITEM_FIELDS = (
     "category",
     "rating",
     "rating_count",
+    "description",
+    "opening_hours",
+    "photos",
     "source",
 )
