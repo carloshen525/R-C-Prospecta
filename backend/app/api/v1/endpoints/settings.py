@@ -87,6 +87,14 @@ def update_settings(payload: SettingUpdate, db: Session = Depends(get_db)):
         if v is None:
             continue
         
+        # Validação da URL da Evolution API
+        if k == "EVOLUTION_API_URL":
+            from app.core.url_validation import validate_evolution_url
+            try:
+                v = validate_evolution_url(str(v))
+            except ValueError as url_err:
+                raise HTTPException(status_code=400, detail=str(url_err))
+
         # Validação do limite diário
         if k == "DAILY_CONTACT_LIMIT":
             val_int = int(v)

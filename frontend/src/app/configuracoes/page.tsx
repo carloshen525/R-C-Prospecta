@@ -324,8 +324,11 @@ export default function ConfiguracoesPage() {
             <div className="md:col-span-2">
               <label className="block font-medium text-slate-700 mb-1">URL do Servidor Evolution API *</label>
               <input
-                type="text"
-                placeholder="https://sua-evolution-api.com"
+                type="url"
+                name="evolution_server_url"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="https://sua-evolution.easypanel.host"
                 value={evoUrl}
                 onChange={(e) => setEvoUrl(e.target.value)}
                 className="w-full p-2.5 border border-slate-200 rounded-lg text-slate-900 font-mono text-xs"

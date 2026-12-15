@@ -45,6 +45,13 @@ class EvolutionAPIClient:
         raw_url = (base_url or settings.EVOLUTION_API_URL or "").strip().rstrip("/")
         if raw_url and not raw_url.startswith("http://") and not raw_url.startswith("https://"):
             raw_url = f"https://{raw_url}"
+        self.config_error: Optional[str] = None
+        if raw_url:
+            from app.core.url_validation import validate_evolution_url
+            try:
+                raw_url = validate_evolution_url(raw_url)
+            except ValueError as url_err:
+                self.config_error = str(url_err)
         self.base_url = raw_url
         self.api_key = (api_key or settings.EVOLUTION_API_KEY or "").strip()
         self.instance_name = (instance_name or settings.EVOLUTION_INSTANCE_NAME or "").strip()
@@ -57,6 +64,8 @@ class EvolutionAPIClient:
 
     def check_connection(self) -> Tuple[bool, str, Dict[str, Any]]:
         """Verifica o estado da conexão e da instância na Evolution API"""
+        if self.config_error:
+            return False, self.config_error, {}
         if not self.base_url:
             return False, "URL do servidor Evolution API não informada.", {}
         if not self.instance_name:
@@ -101,6 +110,8 @@ class EvolutionAPIClient:
         Retorno: (sucesso, tipo, mensagem, dados)
         tipo: 'connected' (já conectada), 'qr' (QR disponível) ou 'error'.
         """
+        if self.config_error:
+            return False, "error", self.config_error, {}
         if not self.base_url:
             return False, "error", "URL do servidor Evolution API não informada. Configure nas Configurações.", {}
         if not self.instance_name:
@@ -128,28 +139,52 @@ class EvolutionAPIClient:
 
                 # Cria a instância se ainda não existir (404) ou se a checagem não confirmar existência
                 if state_res.status_code == 404:
-                    create_payload = {
-                        "instanceName": self.instance_name,
-                        "integration": "WHATSAPP-BAILEYS",
-                        "qrcode": True,
-                    }
-                    create_res = client.post(f"{base}/instance/create", headers=headers, json=create_payload)
-                    if create_res.status_code in (200, 201):
-                        try:
-                            create_data = create_res.json()
-                        except Exception:
-                            create_data = {}
-                        if self._has_qr_data(create_data):
-                            return True, "qr", "QR Code gerado com sucesso.", create_data
-                    elif create_res.status_code in (401, 403):
-                        return False, "error", "API Key inválida ou sem permissão para criar instância na Evolution.", {}
-                    elif create_res.status_code == 404 or "text/html" in create_res.headers.get("content-type", "").lower():
-                        return False, "error", (
-                            f"A URL configurada da Evolution API ({base}) não respondeu como Evolution API "
-                            f"(status {create_res.status_code} ao criar instância). Verifique a URL do servidor "
-                            "Evolution nas Configurações."
-                        ), {}
-                    # 409/400/422 (já existe) ou outros: segue tentando obter o QR via connect
+                    # Antes de criar, verifica se já existe uma instância equivalente na Evolution
+                    # (ex.: registro "carlos-1" vs instância existente "Carlos1")
+                    skip_create = False
+                    try:
+                        fr = client.get(f"{base}/instance/fetchInstances", headers=headers)
+                        if fr.status_code == 200:
+                            desired_norm = re.sub(r"[^a-z0-9]", "", self.instance_name.lower())
+                            for item in (fr.json() or []):
+                                existing_name = item.get("name") or (item.get("instance") or {}).get("instanceName")
+                                if not existing_name:
+                                    continue
+                                if re.sub(r"[^a-z0-9]", "", str(existing_name).lower()) == desired_norm:
+                                    self.instance_name = str(existing_name)
+                                    status_existing = str(item.get("connectionStatus") or "").lower()
+                                    if status_existing in ("open", "connected"):
+                                        return True, "connected", "Instância já está conectada ao WhatsApp.", {
+                                            "instance": {"instanceName": self.instance_name, "state": status_existing}
+                                        }
+                                    skip_create = True
+                                    break
+                    except Exception:
+                        pass
+
+                    if not skip_create:
+                        create_payload = {
+                            "instanceName": self.instance_name,
+                            "integration": "WHATSAPP-BAILEYS",
+                            "qrcode": True,
+                        }
+                        create_res = client.post(f"{base}/instance/create", headers=headers, json=create_payload)
+                        if create_res.status_code in (200, 201):
+                            try:
+                                create_data = create_res.json()
+                            except Exception:
+                                create_data = {}
+                            if self._has_qr_data(create_data):
+                                return True, "qr", "QR Code gerado com sucesso.", create_data
+                        elif create_res.status_code in (401, 403):
+                            return False, "error", "API Key inválida ou sem permissão para criar instância na Evolution.", {}
+                        elif create_res.status_code == 404 or "text/html" in create_res.headers.get("content-type", "").lower():
+                            return False, "error", (
+                                f"A URL configurada da Evolution API ({base}) não respondeu como Evolution API "
+                                f"(status {create_res.status_code} ao criar instância). Verifique a URL do servidor "
+                                "Evolution nas Configurações."
+                            ), {}
+                        # 409/400/422 (já existe) ou outros: segue tentando obter o QR via connect
                 elif state_res.status_code in (401, 403):
                     return False, "error", "API Key inválida ou não autorizada pela Evolution API.", {}
                 elif state_res.status_code not in (200, 404):

@@ -80,6 +80,13 @@ def create_instance(payload: InstanceCreate, db: Session = Depends(get_db), curr
     if not payload.name.strip():
         raise HTTPException(status_code=400, detail="Informe um nome para a instância")
 
+    from app.core.url_validation import validate_evolution_url
+    if payload.api_url and payload.api_url.strip():
+        try:
+            payload.api_url = validate_evolution_url(payload.api_url)
+        except ValueError as url_err:
+            raise HTTPException(status_code=400, detail=str(url_err))
+
     defaults = _user_defaults(db)
     instance_name = (payload.instance_name or _slug_instance_name(payload.name)).strip()
     from app.core.tenant import tenant_scope
@@ -123,7 +130,11 @@ def update_instance(
     if payload.instance_name is not None:
         instance.instance_name = payload.instance_name.strip()
     if payload.api_url is not None:
-        instance.api_url = payload.api_url.strip() or None
+        from app.core.url_validation import validate_evolution_url
+        try:
+            instance.api_url = validate_evolution_url(payload.api_url) or None
+        except ValueError as url_err:
+            raise HTTPException(status_code=400, detail=str(url_err))
     if payload.api_key is not None:
         instance.api_key = payload.api_key.strip() or None
     db.commit()
@@ -215,6 +226,9 @@ def get_instance_qrcode(instance_id: int, db: Session = Depends(get_db), current
     if used_config != (inst_url, inst_key):
         instance.api_url = used_config[0] or None
         instance.api_key = used_config[1] or None
+    # Mantém o identificador real da Evolution (ex.: "Carlos1" em vez de "carlos-1")
+    if getattr(client, "instance_name", None) and client.instance_name != instance.instance_name:
+        instance.instance_name = client.instance_name
 
     if kind == "connected":
         instance.status = "conectado"
