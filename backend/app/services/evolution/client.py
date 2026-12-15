@@ -143,11 +143,19 @@ class EvolutionAPIClient:
                             return True, "qr", "QR Code gerado com sucesso.", create_data
                     elif create_res.status_code in (401, 403):
                         return False, "error", "API Key inválida ou sem permissão para criar instância na Evolution.", {}
-                    # 409/400 (já existe) ou outros: segue tentando obter o QR via connect
+                    elif create_res.status_code == 404 or "text/html" in create_res.headers.get("content-type", "").lower():
+                        return False, "error", (
+                            f"A URL configurada da Evolution API ({base}) não respondeu como Evolution API "
+                            f"(status {create_res.status_code} ao criar instância). Verifique a URL do servidor "
+                            "Evolution nas Configurações."
+                        ), {}
+                    # 409/400/422 (já existe) ou outros: segue tentando obter o QR via connect
                 elif state_res.status_code in (401, 403):
                     return False, "error", "API Key inválida ou não autorizada pela Evolution API.", {}
                 elif state_res.status_code not in (200, 404):
-                    return False, "error", f"Evolution API retornou status {state_res.status_code}: {state_res.text[:150]}", {}
+                    return False, "error", (
+                        f"Evolution API em {base} retornou status {state_res.status_code}: {state_res.text[:150]}"
+                    ), {}
 
                 # Solicita o QR Code (connect) da instância
                 qr_res = client.get(f"{base}/instance/connect/{self.instance_name}", headers=headers)
@@ -164,7 +172,14 @@ class EvolutionAPIClient:
                     return True, "qr", "Resposta recebida da Evolution.", qr_data
                 if qr_res.status_code in (401, 403):
                     return False, "error", "API Key inválida ou não autorizada pela Evolution API.", {}
-                return False, "error", f"Evolution API retornou status {qr_res.status_code} ao gerar QR: {qr_res.text[:150]}", {}
+                if "text/html" in qr_res.headers.get("content-type", "").lower():
+                    return False, "error", (
+                        f"A URL configurada da Evolution API ({base}) retornou uma página HTML (status {qr_res.status_code}) "
+                        "ao gerar o QR Code. Verifique se a URL do servidor Evolution está correta nas Configurações."
+                    ), {}
+                return False, "error", (
+                    f"Evolution API em {base} retornou status {qr_res.status_code} ao gerar QR: {qr_res.text[:150]}"
+                ), {}
         except httpx.ConnectError:
             return False, "error", f"Não foi possível conectar ao servidor Evolution em {base}. Verifique a URL.", {}
         except httpx.TimeoutException:
