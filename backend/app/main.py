@@ -22,6 +22,13 @@ async def lifespan(app: FastAPI):
     logger.info("Inicializando Prospect AI - Criando schema no banco se necessário...")
     Base.metadata.create_all(bind=engine)
 
+    # IMPORTANTE: prepara o schema multi-tenant ANTES de qualquer consulta ORM,
+    # pois os models novos já referenciam as colunas adicionadas pela migração.
+    try:
+        ensure_multitenant_schema(engine)
+    except Exception as mt_err:
+        logger.error(f"Erro na preparação multi-tenant: {mt_err}")
+
     # Garante colunas que possam faltar em bancos PostgreSQL já inicializados
     try:
         with engine.connect() as conn:
@@ -54,8 +61,6 @@ async def lifespan(app: FastAPI):
             db.add(LeadSource(name="OpenStreetMap / Nominatim", slug="osm", is_active=True))
             db.commit()
 
-        # Preparação multi-tenant (colunas, índices e atribuição dos dados legados)
-        ensure_multitenant_schema(engine, db)
     except Exception as e:
         logger.error(f"Erro no bootstrap inicial: {e}")
     finally:

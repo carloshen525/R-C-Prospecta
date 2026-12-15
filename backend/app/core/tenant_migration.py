@@ -5,6 +5,8 @@ Migração automática e idempotente para o modo multi-tenant.
 - Ajusta índices únicos para incluir user_id (PostgreSQL/SQLite).
 - Atribui dados legados (user_id NULL) ao primeiro usuário (dono legado),
   preservando integralmente o funcionamento atual do sistema.
+
+Usa somente SQL puro (sem ORM) para funcionar antes das colunas novas existirem.
 """
 from sqlalchemy import inspect, text
 from app.core.logging import logger
@@ -26,10 +28,10 @@ def _add_column(conn, table_name: str, column_name: str, ddl_type: str):
         conn.commit()
     except Exception as exc:
         conn.rollback()
-        logger.debug(f"Coluna {table_name}.{column_name} não adicionada: {exc}")
+        logger.warning(f"Coluna {table_name}.{column_name} não adicionada: {exc}")
 
 
-def ensure_multitenant_schema(engine, db):
+def ensure_multitenant_schema(engine, db=None):
     """Executa migrações leves de schema e backfill do tenant legado."""
     dialect = engine.dialect.name
     try:
@@ -48,7 +50,6 @@ def ensure_multitenant_schema(engine, db):
                     "ALTER TABLE generated_sequences ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id)",
                     "ALTER TABLE leads ADD COLUMN IF NOT EXISTS opening_hours VARCHAR(255)",
                     "ALTER TABLE leads ADD COLUMN IF NOT EXISTS photos JSONB",
-                    "UPDATE users SET plan = COALESCE(plan, 'basico'), max_instances = COALESCE(max_instances, 1), service_type = COALESCE(service_type, 'trafego')",
                 ]
                 for stmt in ddl:
                     try:
@@ -56,7 +57,17 @@ def ensure_multitenant_schema(engine, db):
                         conn.commit()
                     except Exception as e:
                         conn.rollback()
-                        logger.debug(f"DDL ignorado ({stmt[:60]}): {e}")
+                        logger.warning(f"DDL ignorado ({stmt[:70]}): {e}")
+                try:
+                    conn.execute(text(
+                        "UPDATE users SET plan = COALESCE(plan, 'basico'), "
+                        "max_instances = COALESCE(max_instances, 1), "
+                        "service_type = COALESCE(service_type, 'trafego')"
+                    ))
+                    conn.commit()
+                except Exception as e:
+                    conn.rollback()
+                    logger.warning(f"Default dos usuários não aplicado: {e}")
             else:
                 _add_column(conn, "users", "plan", "VARCHAR(50) DEFAULT 'basico'")
                 _add_column(conn, "users", "max_instances", "INTEGER DEFAULT 1")
@@ -75,25 +86,12 @@ def ensure_multitenant_schema(engine, db):
 
     # Backfill: primeiro usuário existente é o dono legado dos dados atuais
     try:
-        from app.models.user import User
-        owner = db.query(User).order_by(User.id.asc()).first()
-        if not owner:
-            return
-        owner_id = owner.id
-
-        tables = [
-            "settings",
-            "suppression_list",
-            "sending_daily_usage",
-            "conversations",
-            "messages",
-            "generated_sequences",
-            "leads",
-            "campaigns",
-            "extraction_jobs",
-            "activity_logs",
-        ]
         with engine.begin() as conn:
+            row = conn.execute(text("SELECT id FROM users ORDER BY id ASC LIMIT 1")).first()
+            if not row:
+                return
+            owner_id = row[0]
+
             # Deriva o dono de conversas/mensagens/sequências a partir do lead
             for table in ("conversations", "messages", "generated_sequences"):
                 try:
@@ -103,7 +101,19 @@ def ensure_multitenant_schema(engine, db):
                     ))
                 except Exception:
                     pass
-            for table in tables:
+
+            for table in (
+                "settings",
+                "suppression_list",
+                "sending_daily_usage",
+                "conversations",
+                "messages",
+                "generated_sequences",
+                "leads",
+                "campaigns",
+                "extraction_jobs",
+                "activity_logs",
+            ):
                 try:
                     conn.execute(text(f"UPDATE {table} SET user_id = :owner WHERE user_id IS NULL"), {"owner": owner_id})
                 except Exception:
@@ -123,7 +133,7 @@ def ensure_multitenant_schema(engine, db):
                 try:
                     conn.execute(text(stmt))
                 except Exception as e:
-                    logger.debug(f"Índice ignorado ({stmt[:50]}): {e}")
+                    logger.warning(f"Índice ignorado ({stmt[:60]}): {e}")
         logger.info(f"Schema multi-tenant pronto. Dados legados atribuídos ao usuário {owner_id}.")
     except Exception as e:
         logger.warning(f"Falha no backfill multi-tenant: {e}")
