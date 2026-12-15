@@ -16,26 +16,32 @@ from app.core.logging import logger
 
 router = APIRouter()
 
-def run_generate_messages_background(campaign_id: int):
-    db = SessionLocal()
-    try:
-        from app.tasks.ai_tasks import generate_messages_for_campaign_leads
-        generate_messages_for_campaign_leads(None, campaign_id)
-    except Exception as e:
-        logger.error(f"Erro ao gerar mensagens em background: {e}")
-    finally:
-        db.close()
+def run_generate_messages_background(campaign_id: int, user_id: Optional[int] = None):
+    from app.core.tenant import get_current_tenant, tenant_scope
+    tenant_id = user_id if user_id is not None else get_current_tenant()
+    with tenant_scope(tenant_id):
+        db = SessionLocal()
+        try:
+            from app.tasks.ai_tasks import generate_messages_for_campaign_leads
+            generate_messages_for_campaign_leads(None, campaign_id)
+        except Exception as e:
+            logger.error(f"Erro ao gerar mensagens em background: {e}")
+        finally:
+            db.close()
 
-def run_dispatch_background(campaign_id: int):
-    db = SessionLocal()
-    try:
-        from app.services.campaigns.engine import CampaignExecutionEngine
-        engine = CampaignExecutionEngine(db=db)
-        engine.dispatch_next_batch(max_messages=5)
-    except Exception as e:
-        logger.error(f"Erro no background dispatch da campanha {campaign_id}: {e}")
-    finally:
-        db.close()
+def run_dispatch_background(campaign_id: int, user_id: Optional[int] = None):
+    from app.core.tenant import get_current_tenant, tenant_scope
+    tenant_id = user_id if user_id is not None else get_current_tenant()
+    with tenant_scope(tenant_id):
+        db = SessionLocal()
+        try:
+            from app.services.campaigns.engine import CampaignExecutionEngine
+            engine = CampaignExecutionEngine(db=db)
+            engine.dispatch_next_batch(max_messages=5)
+        except Exception as e:
+            logger.error(f"Erro no background dispatch da campanha {campaign_id}: {e}")
+        finally:
+            db.close()
 
 @router.get("", response_model=List[CampaignResponse])
 def list_campaigns(skip: int = 0, limit: int = 50, db: Session = Depends(get_db)):
@@ -81,15 +87,18 @@ def create_campaign(camp_in: CampaignCreate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(campaign)
 
-    # Associa leads selecionados (deduplicando ids)
+    # Associa apenas leads pertencentes ao próprio usuário (deduplicando ids)
+    owned_lead_ids = set()
     if camp_in.lead_ids:
-        for lid in set(camp_in.lead_ids):
+        owned_rows = db.query(Lead.id).filter(Lead.id.in_(camp_in.lead_ids)).all()
+        owned_lead_ids = {row[0] for row in owned_rows}
+        for lid in owned_lead_ids:
             assoc = CampaignLead(campaign_id=campaign.id, lead_id=lid, status="aguardando")
             db.add(assoc)
         db.commit()
 
     resp = CampaignResponse.from_orm(campaign)
-    resp.total_leads = len(camp_in.lead_ids or [])
+    resp.total_leads = len(owned_lead_ids)
     return resp
 
 @router.get("/{campaign_id}", response_model=CampaignResponse)
@@ -159,11 +168,13 @@ def campaign_action(
             CampaignLead.campaign_id == campaign.id,
             CampaignLead.status == "aguardando"
         ).count()
+        from app.core.tenant import get_current_tenant
+        owner_id = get_current_tenant()
         if pending_gen > 0:
-            background_tasks.add_task(run_generate_messages_background, campaign.id)
+            background_tasks.add_task(run_generate_messages_background, campaign.id, owner_id)
 
         # Dispara mensagens prontas em background
-        background_tasks.add_task(run_dispatch_background, campaign.id)
+        background_tasks.add_task(run_dispatch_background, campaign.id, owner_id)
 
     elif act == "pause":
         campaign.status = "pausada"
@@ -171,7 +182,8 @@ def campaign_action(
     elif act == "resume":
         campaign.status = "ativa"
         db.commit()
-        background_tasks.add_task(run_dispatch_background, campaign.id)
+        from app.core.tenant import get_current_tenant
+        background_tasks.add_task(run_dispatch_background, campaign.id, get_current_tenant())
     elif act == "stop":
         campaign.status = "concluida"
         db.commit()
@@ -245,20 +257,27 @@ def trigger_message_generation(
         from app.tasks.ai_tasks import generate_messages_for_campaign_leads
         generate_messages_for_campaign_leads.delay(campaign_id)
     except Exception:
-        background_tasks.add_task(run_generate_messages_background, campaign_id)
+        from app.core.tenant import get_current_tenant
+        background_tasks.add_task(run_generate_messages_background, campaign_id, get_current_tenant())
 
     return {"status": "success", "message": "Geração de mensagens iniciada em segundo plano"}
 
 @router.get("/{campaign_id}/leads")
 def get_campaign_leads(campaign_id: int, db: Session = Depends(get_db)):
+    campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campanha nÃ£o encontrada")
+    owned_lead_ids = {row[0] for row in db.query(Lead.id).all()}
     assocs = db.query(CampaignLead).filter(CampaignLead.campaign_id == campaign_id).all()
     leads_data = []
     for a in assocs:
+        if a.lead_id not in owned_lead_ids:
+            continue
         leads_data.append({
             "campaign_lead_id": a.id,
             "status": a.status,
             "error_message": a.error_message,
-            "lead": a.lead
+            "lead": db.query(Lead).filter(Lead.id == a.lead_id).first()
         })
     return leads_data
 

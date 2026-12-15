@@ -9,7 +9,9 @@ from app.core.exceptions import ProspectAIException
 from app.core.logging import logger
 from app.models.user import User
 from app.models.lead_source import LeadSource
-from app.core.security import get_password_hash
+from app.core.security import get_password_hash, decode_access_token
+from app.core.tenant import set_current_tenant, reset_current_tenant
+from app.core.tenant_migration import ensure_multitenant_schema
 
 import app.models
 from sqlalchemy import text
@@ -51,6 +53,9 @@ async def lifespan(app: FastAPI):
             db.add(LeadSource(name="Google Maps", slug="google_maps", is_active=True))
             db.add(LeadSource(name="OpenStreetMap / Nominatim", slug="osm", is_active=True))
             db.commit()
+
+        # Preparação multi-tenant (colunas, índices e atribuição dos dados legados)
+        ensure_multitenant_schema(engine, db)
     except Exception as e:
         logger.error(f"Erro no bootstrap inicial: {e}")
     finally:
@@ -75,6 +80,31 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Middleware multi-tenant: define o tenant ativo a partir do token JWT.
+# Admin, autenticação e webhooks rodam sem filtro automático de tenant.
+@app.middleware("http")
+async def tenant_context_middleware(request: Request, call_next):
+    path = request.url.path or ""
+    is_unscoped = (
+        path.startswith("/api/v1/admin")
+        or path.startswith("/api/v1/auth")
+        or path.startswith("/api/v1/webhooks")
+    )
+    token = set_current_tenant(None)
+    try:
+        if not is_unscoped:
+            auth_header = request.headers.get("authorization") or ""
+            if auth_header.lower().startswith("bearer "):
+                payload = decode_access_token(auth_header.split(" ", 1)[1].strip())
+                if payload and payload.get("sub"):
+                    try:
+                        token = set_current_tenant(int(payload["sub"]))
+                    except (TypeError, ValueError):
+                        pass
+        return await call_next(request)
+    finally:
+        reset_current_tenant(token)
 
 # Handler central de exceções de negócio
 @app.exception_handler(ProspectAIException)

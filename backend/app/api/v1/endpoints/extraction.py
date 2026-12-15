@@ -19,12 +19,17 @@ router = APIRouter()
 
 def execute_job_in_background(job_id: int):
     from app.database import SessionLocal
+    from app.models.extraction_job import ExtractionJob
+    from app.core.tenant import tenant_scope
     db = SessionLocal()
     try:
-        service = LeadAcquisitionService(db=db)
-        service.execute_extraction(job_id)
+        job_row = db.query(ExtractionJob).filter(ExtractionJob.id == job_id).first()
+        owner_id = job_row.user_id if job_row else None
+        with tenant_scope(owner_id):
+            service = LeadAcquisitionService(db=db)
+            service.execute_extraction(job_id)
     except Exception as e:
-        logger.error(f"Erro no background job de extração {job_id}: {e}")
+        logger.error(f"Erro no background job de extraÃ§Ã£o {job_id}: {e}")
     finally:
         db.close()
 
@@ -102,9 +107,10 @@ async def import_extraction_file(
             detail="Arquivo inválido: envie o JSON exportado pelo extrator local.",
         )
 
+    from app.core.tenant import get_current_tenant
     service = LeadAcquisitionService(db=db)
     try:
-        res = service.import_from_file(payload, campaign_id=campaign_id)
+        res = service.import_from_file(payload, campaign_id=campaign_id, user_id=get_current_tenant())
     except ValueError as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e))

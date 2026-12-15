@@ -71,24 +71,29 @@ def set_setting_val(db: Session, key: str, value: Any, category: str = "automati
         s.value = str(value)
     db.commit()
 
-def _start_background_dispatch(max_leads: int, log_tag: str):
+def _start_background_dispatch(max_leads: int, log_tag: str, user_id: Optional[int] = None):
     """Dispara o processamento da fila em segundo plano, sem travar a requisição."""
+    from app.core.tenant import get_current_tenant, tenant_scope
+
+    tenant_id = user_id if user_id is not None else get_current_tenant()
+
     def _run():
-        bg_db = SessionLocal()
-        try:
-            result = CampaignExecutionEngine(db=bg_db).process_waiting_queue(
-                max_leads=max_leads,
-                apply_min_interval=False,
-                use_cycle_lock=False,
-            )
-            logger.info(
-                f"[{log_tag}] leads contatados={result['processed']} "
-                f"motivo={result.get('reason')} erros={result['errors']}"
-            )
-        except Exception as dispatch_err:
-            logger.error(f"[{log_tag}] Erro ao processar fila: {dispatch_err}")
-        finally:
-            bg_db.close()
+        with tenant_scope(tenant_id):
+            bg_db = SessionLocal()
+            try:
+                result = CampaignExecutionEngine(db=bg_db).process_waiting_queue(
+                    max_leads=max_leads,
+                    apply_min_interval=False,
+                    use_cycle_lock=False,
+                )
+                logger.info(
+                    f"[{log_tag}] leads contatados={result['processed']} "
+                    f"motivo={result.get('reason')} erros={result['errors']}"
+                )
+            except Exception as dispatch_err:
+                logger.error(f"[{log_tag}] Erro ao processar fila: {dispatch_err}")
+            finally:
+                bg_db.close()
 
     threading.Thread(
         target=_run,
@@ -118,7 +123,7 @@ def get_or_create_system_campaign(db: Session) -> Campaign:
 def get_automation_status(db: Session = Depends(get_db)):
     """Retorna o status atual da Automação de Prospecção (Ativa ou Pausada)"""
     status = get_setting_val(db, "AUTOMATION_STATUS", "ativa")
-    window_open, window_msg = is_within_sending_window()
+    window_open, window_msg = is_within_sending_window(db=db)
     
     # Cota diária
     today = get_now_in_brazil().date()
@@ -210,6 +215,16 @@ def simulate_message(payload: SimulateRequest, db: Session = Depends(get_db)):
     3. Gera a mensagem com a IA
     4. Retorna as informações encontradas e a mensagem formatada para cópia e validação
     """
+    from app.core.tenant import get_current_tenant
+    from app.models.user import User
+    from app.services.message_generator.generator import SITE_SALES_SYSTEM_PROMPT
+
+    owner = None
+    tenant_id = get_current_tenant()
+    if tenant_id:
+        owner = db.query(User).filter(User.id == tenant_id).first()
+    is_site_sales = ((owner.service_type if owner else "trafego") or "trafego").lower() == "sites"
+
     website_service = WebsiteAnalysisService(timeout_seconds=12.0)
     website_analysis = None
     extracted_info = {
@@ -222,7 +237,7 @@ def simulate_message(payload: SimulateRequest, db: Session = Depends(get_db)):
         "site_acessado": False
     }
 
-    if payload.website_url:
+    if payload.website_url and not is_site_sales:
         website_analysis = website_service.analyze(payload.website_url)
         if website_analysis.get("status") not in ("skipped", "failed"):
             extracted_info["site_acessado"] = True
@@ -235,7 +250,11 @@ def simulate_message(payload: SimulateRequest, db: Session = Depends(get_db)):
             extracted_info["resumo_site"] = f"Não foi possível acessar ({website_analysis.get('reason', 'falha')}). Usando informações básicas."
 
     # Prepara o prompt do sistema
-    prompt_to_use = payload.custom_prompt or get_setting_val(db, "AUTOMATION_PROMPT", DEFAULT_PROMPT)
+    if is_site_sales:
+        prompt_to_use = SITE_SALES_SYSTEM_PROMPT
+        extracted_info["resumo_site"] = "Modo Venda de Sites: usando dados públicos do Google Maps (sem acessar o site)."
+    else:
+        prompt_to_use = payload.custom_prompt or get_setting_val(db, "AUTOMATION_PROMPT", DEFAULT_PROMPT)
     
     # Monta contexto do lead para a IA
     lead_prompt = f"""DADOS DO ESTABELECIMENTO PARA PROSPECÇÃO:

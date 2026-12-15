@@ -215,3 +215,15 @@ python -m pytest backend/tests -v
 - `test_webhook_idempotency`: Deduplicação garantida por event_id.
 - `test_webhook_incoming_cancels_future_sequence_messages`: Cancelamento em tempo real da sequência ao receber resposta.
 - `test_webhook_opt_out_stop_keyword_adds_to_suppression_list`: Supressão automática ao detectar intenção de saída.
+
+## Multi-tenant e Painel Administrativo
+
+O sistema agora é **multi-tenant**: cada usuário tem seu próprio ambiente isolado (leads, projetos, conversas, campanhas, histórico, configurações, lista de supressão e instâncias WhatsApp), filtrado automaticamente pelo `user_id` em todas as consultas.
+
+- **Login:** acesse `/login`. O usuário inicial `admin@prospectai.com` / `admin123` é administrador e recebe automaticamente os dados legados (migração automática no startup).
+- **Administração (`/admin`):** visível apenas para administradores. Dashboard com estatísticas gerais, gestão de usuários (criar, editar, excluir, suspender/ativar, resetar senha, definir plano e limite de instâncias) e listagem de instâncias.
+- **Instâncias WhatsApp (`/instancias`):** cada usuário gerencia suas próprias instâncias dentro do limite do plano (`max_instances`). Ao exceder o limite, o backend responde `Você atingiu o limite de instâncias do seu plano.`
+- **Segurança:** todas as rotas da API exigem token JWT (exceto login, registro e webhook da Evolution). O backend valida o tenant em cada requisição e filtra automaticamente todas as consultas ORM.
+- **Tipo de serviço (Configurações → Prospect AI):**
+  - `Gestão de Tráfego`: comportamento original (analisa o site da empresa para personalizar a mensagem).
+  - `Venda de Sites`: não acessa o site; gera a mensagem a partir dos dados públicos do Google Maps (nome, categoria, endereço, avaliações, descrição, horário, fotos) oferecendo criação de site.

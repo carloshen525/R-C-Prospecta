@@ -55,6 +55,39 @@ Retorne SOMENTE um JSON válido no formato:
 }
 </formato_de_saida>"""
 
+SITE_SALES_SYSTEM_PROMPT = """<quem_voce_e>
+Você é Carlos, especialista em criação de sites profissionais para empresas locais.
+Você escreve de forma humana, natural e autêntica pelo WhatsApp — como um profissional respeitoso que pesquisou a empresa antes de mandar mensagem.
+</quem_voce_e>
+
+<diretrizes_de_personalizacao_obrigatorias>
+NUNCA repita o mesmo texto padronizado para empresas diferentes.
+Use os dados públicos reais do Google Maps (nome, categoria, endereço, avaliações, descrição, horário) para personalizar cada mensagem.
+
+ESTRUTURA DAS 3 MENSAGENS:
+1. MENSAGEM 1: Cumprimento natural, mencione o nome da empresa e que a encontrou no Google Maps pesquisando empresas da cidade.
+2. MENSAGEM 2: Comente um ponto positivo real encontrado no perfil (ex.: avaliação, quantidade de avaliações, especialidade/categoria) e levante de forma leve a dificuldade de atrair novos clientes quando a empresa não tem um site próprio ou tem um site fraco/desatualizado.
+3. MENSAGEM 3: Apresente seu trabalho de criação de sites profissionais (rápidos, modernos e otimizados para aparecer no Google) e faça um convite leve para uma conversa rápida de 10 a 15 minutos sem compromisso.
+</diretrizes_de_personalizacao_obrigatorias>
+
+<proibicoes>
+- NUNCA use termos técnicos como "SEO", "ROI", "leads", "conversão", "funil".
+- NUNCA invente informações que não estejam nos dados fornecidos.
+- NUNCA afirme que a empresa está perdendo clientes ou desesperada.
+- NUNCA copie e cole o mesmo modelo para empresas diferentes.
+</proibicoes>
+
+<formato_de_saida>
+Retorne SOMENTE um JSON válido no formato:
+{
+  "messages": [
+    {"part": 1, "message": "texto da mensagem 1"},
+    {"part": 2, "message": "texto da mensagem 2"},
+    {"part": 3, "message": "texto da mensagem 3"}
+  ]
+}
+</formato_de_saida>"""
+
 class MessageGeneratorService:
     def __init__(self, db: Session, ai_service: Optional[AIService] = None):
         self.db = db
@@ -75,21 +108,48 @@ class MessageGeneratorService:
             existing_seq = self.db.query(GeneratedSequence).filter(GeneratedSequence.lead_id == lead.id).first()
             return existing_seq, existing_msgs
 
-        # 1. Se o lead tiver website e ainda não foi analisado, realiza a análise
+        # Tipo de serviço do dono do lead: 'trafego' (padrão) ou 'sites'
+        from app.models.user import User
+        owner_id = lead.user_id or (campaign.user_id if campaign else None)
+        owner = self.db.query(User).filter(User.id == owner_id).first() if owner_id else None
+        is_site_sales = ((owner.service_type if owner else "trafego") or "trafego").lower() == "sites"
+
         website_context = ""
         specialties_found = []
-        if lead.website:
-            if not lead.website_data or not lead.website_data.get("detected_specialties"):
-                analysis = self.website_service.analyze(lead.website)
-                lead.website_data = analysis
-                lead.website_analyzed_at = datetime.utcnow()
-                self.db.commit()
+        if is_site_sales:
+            # VENDA DE SITES: não acessa o website; usa apenas os dados públicos do Google Maps
+            photos = lead.photos if isinstance(lead.photos, list) else []
+            prompt = f"""Gere uma sequência de 3 mensagens EXCLUSIVA, autêntica e altamente personalizada oferecendo CRIAÇÃO DE SITE PROFISSIONAL para este estabelecimento, usando SOMENTE os dados públicos do Google Maps abaixo:
+Empresa: {lead.company_name}
+Categoria: {lead.category or lead.segment or campaign.segment or 'Empresa local'}
+Endereço: {lead.address or 'não informado'} - {lead.city or campaign.location or 'Brasil'}/{lead.state or ''}
+Avaliação no Google: {lead.rating if lead.rating is not None else 'sem avaliação'} ({lead.rating_count or 0} avaliações)
+Descrição pública: {(lead.description or 'não informada')[:400]}
+Horário de funcionamento: {lead.opening_hours or 'não informado'}
+Fotos públicas disponíveis: {len(photos)}
+Telefone: {lead.phone or 'não informado'}
+Site atual: {lead.website or 'não possui site'}
 
-        if lead.website_data and lead.website_data.get("status") == "success":
-            wb = lead.website_data
-            specialties_found = wb.get("detected_specialties") or wb.get("services") or wb.get("main_headings") or []
-            summary_desc = wb.get("about_summary") or wb.get("meta_description") or wb.get("summary") or ""
-            website_context = f"""
+DIRETRIZES OBRIGATÓRIAS:
+1. NÃO use frases genéricas prontas. Personalize com os dados reais acima.
+2. Na Mensagem 1: Apresente Carlos pelo nome de forma leve e natural, citando o nome da empresa e que a encontrou no Google Maps pesquisando empresas da cidade.
+3. Na Mensagem 2: Cite um ponto positivo real (categoria, avaliação, quantidade de avaliações ou descrição) e comente de forma leve sobre a importância de um site profissional para transformar quem pesquisa no Google em cliente.
+4. Na Mensagem 3: Apresente seu trabalho de criação de sites profissionais e feche com convite para uma conversa rápida de 10 a 15 minutos sem compromisso.
+"""
+        else:
+            # GESTÃO DE TRÁFEGO: comportamento original (analisa o site da empresa)
+            if lead.website:
+                if not lead.website_data or not lead.website_data.get("detected_specialties"):
+                    analysis = self.website_service.analyze(lead.website)
+                    lead.website_data = analysis
+                    lead.website_analyzed_at = datetime.utcnow()
+                    self.db.commit()
+
+            if lead.website_data and lead.website_data.get("status") == "success":
+                wb = lead.website_data
+                specialties_found = wb.get("detected_specialties") or wb.get("services") or wb.get("main_headings") or []
+                summary_desc = wb.get("about_summary") or wb.get("meta_description") or wb.get("summary") or ""
+                website_context = f"""
 INFORMAÇÕES REAIS EXTRAÍDAS DO WEBSITE DA CLÍNICA:
 - URL do Site: {wb.get('url')}
 - Título do Site: {wb.get('title')}
@@ -97,8 +157,8 @@ INFORMAÇÕES REAIS EXTRAÍDAS DO WEBSITE DA CLÍNICA:
 - Resumo institucional do site: {summary_desc[:300]}
 """
 
-        # 2. Monta o prompt do lead com diretrizes ativas de personalização
-        prompt = f"""Gere uma sequência de 3 mensagens EXCLUSIVA, autêntica e altamente personalizada para este estabelecimento:
+            # 2. Monta o prompt do lead com diretrizes ativas de personalização
+            prompt = f"""Gere uma sequência de 3 mensagens EXCLUSIVA, autêntica e altamente personalizada para este estabelecimento:
 Empresa: {lead.company_name}
 Segmento: {lead.segment or campaign.segment or 'Clínica Odontológica'}
 Cidade: {lead.city or campaign.location or 'Brasil'}
@@ -124,7 +184,10 @@ DIRETRIZES DE PERSONALIZAÇÃO OBRIGATÓRIAS:
         except Exception:
             pass
 
-        system_prompt_to_use = saved_prompt or SYSTEM_PROMPT
+        if is_site_sales:
+            system_prompt_to_use = SITE_SALES_SYSTEM_PROMPT
+        else:
+            system_prompt_to_use = saved_prompt or SYSTEM_PROMPT
         preferred_provider = saved_provider or (campaign.ai_provider if campaign else None) or "groq"
         ai_output, provider_used, model_used = self.ai_service.generate_sequence_with_fallback(
             prompt=prompt,
@@ -134,6 +197,7 @@ DIRETRIZES DE PERSONALIZAÇÃO OBRIGATÓRIAS:
 
         # 4. Salva o registro da sequência gerada
         sequence = GeneratedSequence(
+            user_id=owner_id,
             campaign_id=campaign.id,
             lead_id=lead.id,
             ai_provider_used=provider_used,
@@ -161,6 +225,7 @@ DIRETRIZES DE PERSONALIZAÇÃO OBRIGATÓRIAS:
             adjusted_scheduled_time = adjust_to_business_hours(scheduled_time)
 
             msg = Message(
+                user_id=owner_id,
                 sequence_id=sequence.id,
                 campaign_id=campaign.id,
                 lead_id=lead.id,

@@ -143,7 +143,11 @@ def bulk_action(action_data: LeadBulkAction, db: Session = Depends(get_db)):
 
     if action_data.action == "add_to_campaign":
         if not action_data.campaign_id:
-            raise HTTPException(status_code=400, detail="campaign_id obrigatório para esta ação")
+            raise HTTPException(status_code=400, detail="campaign_id obrigatÃ³rio para esta aÃ§Ã£o")
+        from app.models.campaign import Campaign
+        owned_campaign = db.query(Campaign).filter(Campaign.id == action_data.campaign_id).first()
+        if not owned_campaign:
+            raise HTTPException(status_code=404, detail="Campanha nÃ£o encontrada")
         for lead in leads:
             if lead.is_eligible and lead.phone:
                 exists = db.query(CampaignLead).filter(

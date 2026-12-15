@@ -72,6 +72,10 @@ class AIService:
 
     def test_provider(self, provider_name: str, api_key: Optional[str] = None) -> Tuple[bool, str]:
         name = provider_name.lower()
+        if not api_key:
+            existing = self.get_provider(name)
+            if existing:
+                return existing.test_connection()
         if name == "openai":
             p = OpenAIProvider(api_key=api_key or settings.OPENAI_API_KEY)
             return p.test_connection()

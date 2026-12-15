@@ -10,6 +10,7 @@ from app.models.conversation import Conversation, ConversationEvent
 from app.models.suppression_list import SuppressionList
 from app.services.lead_acquisition.lead_service import normalize_phone_e164
 from app.core.logging import logger
+from app.core.tenant import tenant_scope
 
 STOP_KEYWORDS = ["pare", "parar", "sair", "remover", "não quero", "nao quero", "cancelar", "descadastrar", "bloquear", "stop"]
 
@@ -51,14 +52,16 @@ class EvolutionWebhookProcessor:
         self.db.flush()
 
         try:
-            # Tratamento de mensagem recebida
-            # Evolution API v1/v2 emite 'messages.upsert' ou 'MESSAGES_UPSERT'
-            if event_type.lower() in ("messages.upsert", "messages_upsert"):
-                self._handle_incoming_message(data_block, message_id)
-            
-            # Confirmações de entrega ou atualização de status
-            elif event_type.lower() in ("messages.update", "messages_update"):
-                self._handle_status_update(data_block)
+            owner_id = self._resolve_owner(payload, data_block)
+            with tenant_scope(owner_id):
+                # Tratamento de mensagem recebida
+                # Evolution API v1/v2 emite 'messages.upsert' ou 'MESSAGES_UPSERT'
+                if event_type.lower() in ("messages.upsert", "messages_upsert"):
+                    self._handle_incoming_message(data_block, message_id)
+
+                # Confirmações de entrega ou atualização de status
+                elif event_type.lower() in ("messages.update", "messages_update"):
+                    self._handle_status_update(data_block)
 
             webhook_rec.processed = True
             self.db.commit()
@@ -70,6 +73,32 @@ class EvolutionWebhookProcessor:
             self.db.commit()
             logger.error(f"Erro ao processar webhook {message_id}: {e}")
             return False, str(e)
+
+    def _resolve_owner(self, payload: Dict[str, Any], data: Dict[str, Any]):
+        """Descobre o tenant dono da instância que recebeu o evento."""
+        instance_name = (
+            payload.get("instance")
+            or payload.get("instanceName")
+            or data.get("instance")
+            or data.get("instanceName")
+        )
+        if not instance_name:
+            return None
+        try:
+            from app.models.whatsapp_instance import WhatsAppInstance
+            inst = self.db.query(WhatsAppInstance).filter(
+                WhatsAppInstance.instance_name == instance_name
+            ).first()
+            if inst:
+                return inst.user_id
+            from app.models.setting import Setting
+            setting = self.db.query(Setting).filter(
+                Setting.key == "EVOLUTION_INSTANCE_NAME",
+                Setting.value == instance_name,
+            ).first()
+            return setting.user_id if setting else None
+        except Exception:
+            return None
 
     def _handle_incoming_message(self, data: Dict[str, Any], message_id: str):
         key = data.get("key", {})
@@ -113,6 +142,7 @@ class EvolutionWebhookProcessor:
             conversation = self.db.query(Conversation).filter(Conversation.lead_id == lead.id).first()
             if not conversation:
                 conversation = Conversation(
+                    user_id=lead.user_id,
                     lead_id=lead.id,
                     phone=lead.phone or normalized_phone,
                     status="aberta",
@@ -148,6 +178,7 @@ class EvolutionWebhookProcessor:
                 supp = self.db.query(SuppressionList).filter(SuppressionList.phone == normalized_phone).first()
                 if not supp:
                     self.db.add(SuppressionList(
+                        user_id=lead.user_id,
                         phone=normalized_phone,
                         reason="opt_out",
                         notes=f"Solicitado via WhatsApp: {text[:100]}"

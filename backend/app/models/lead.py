@@ -22,6 +22,8 @@ class Lead(Base):
     rating = Column(Float, nullable=True)
     rating_count = Column(Integer, nullable=True)
     description = Column(Text, nullable=True)
+    opening_hours = Column(String(255), nullable=True)
+    photos = Column(JSON, nullable=True)
     source = Column(String(50), default="Google Maps", nullable=False)
 
     # Status: novo, aguardando_processamento, mensagens_geradas, na_fila, contatado, respondeu, interessado, sem_interesse, nao_contatar, erro

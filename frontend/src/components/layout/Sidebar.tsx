@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import {
   LayoutDashboard,
@@ -16,7 +16,9 @@ import {
   Clock,
   CheckCircle2,
   AlertCircle,
-  Zap
+  Zap,
+  ShieldCheck,
+  Smartphone
 } from "lucide-react";
 import { api } from "@/lib/api";
 
@@ -27,12 +29,21 @@ const NAV_ITEMS = [
   { name: "Automação IA", href: "/automacao", icon: Zap },
   { name: "Inteligência Artificial", href: "/ia", icon: Bot },
   { name: "WhatsApp", href: "/whatsapp", icon: MessageSquare },
+  { name: "Instâncias", href: "/instancias", icon: Smartphone },
   { name: "Relatórios", href: "/relatorios", icon: BarChart3 },
   { name: "Configurações", href: "/configuracoes", icon: Settings },
 ];
 
+const ADMIN_ITEM = { name: "Administração", href: "/admin", icon: ShieldCheck };
+
 export function Sidebar() {
   const pathname = usePathname();
+  const router = useRouter();
+  const [user, setUser] = useState<any>(null);
+
+  useEffect(() => {
+    api.getMe().then(setUser).catch(() => {});
+  }, []);
   const [statusInfo, setStatusInfo] = useState<{
     isOpen: boolean;
     sentToday: number;
@@ -82,7 +93,7 @@ export function Sidebar() {
 
       {/* Navigation */}
       <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-        {NAV_ITEMS.map((item) => {
+        {(user?.is_superuser ? [ADMIN_ITEM, ...NAV_ITEMS] : NAV_ITEMS).map((item) => {
           const Icon = item.icon;
           const isActive = pathname === item.href || (item.href !== "/" && pathname.startsWith(item.href));
 
@@ -141,18 +152,20 @@ export function Sidebar() {
       <div className="p-3 border-t border-slate-100 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-full bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-700 font-semibold text-xs">
-            C
+            {(user?.full_name || "U").charAt(0).toUpperCase()}
           </div>
           <div className="truncate">
-            <p className="text-xs font-semibold text-slate-800 truncate">Carlos</p>
-            <p className="text-[11px] text-slate-600 truncate">Proprietário</p>
+            <p className="text-xs font-semibold text-slate-800 truncate">{user?.full_name || "Usuário"}</p>
+            <p className="text-[11px] text-slate-600 truncate">
+              {user?.is_superuser ? "Administrador" : "Usuário"}
+            </p>
           </div>
         </div>
         <button
           onClick={() => {
             if (typeof window !== "undefined") {
               localStorage.removeItem("prospect_token");
-              window.location.reload();
+              router.replace("/login");
             }
           }}
           title="Sair"

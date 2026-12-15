@@ -37,6 +37,10 @@ export async function fetchApi<T>(endpoint: string, options: RequestInit = {}): 
   });
 
   if (!response.ok) {
+    if (response.status === 401 && typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
+      localStorage.removeItem("prospect_token");
+      window.location.href = "/login";
+    }
     let errorMsg = `Erro ${response.status}: ${response.statusText}`;
     try {
       const errorJson = await response.json();
@@ -65,8 +69,15 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: formData.toString(),
-    }).then(r => {
-      if (!r.ok) throw new Error("Credenciais inválidas");
+    }).then(async r => {
+      if (!r.ok) {
+        let msg = "Credenciais inválidas";
+        try {
+          const j = await r.json();
+          if (typeof j.detail === "string") msg = j.detail;
+        } catch {}
+        throw new Error(msg);
+      }
       return r.json();
     }),
 
@@ -247,4 +258,65 @@ export const api = {
   dispatchAutomationNow: () =>
     fetchApi<any>("/automation/dispatch-now", { method: "POST" }),
   getAutomationHistory: () => fetchApi<any>("/automation/history"),
+
+  // Tipo de serviço (Prospect AI): trafego | sites
+  updateServiceType: (serviceType: string) =>
+    fetchApi<any>("/settings/service-type", {
+      method: "PUT",
+      body: JSON.stringify({ service_type: serviceType }),
+    }),
+
+  // Instâncias WhatsApp (por usuário, com limite do plano)
+  listInstances: () => fetchApi<any[]>("/instances"),
+  createInstance: (data: { name: string; instance_name?: string; api_url?: string; api_key?: string }) =>
+    fetchApi<any>("/instances", { method: "POST", body: JSON.stringify(data) }),
+  updateInstance: (id: number, data: any) =>
+    fetchApi<any>(`/instances/${id}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteInstance: (id: number) =>
+    fetchApi<any>(`/instances/${id}`, { method: "DELETE" }),
+  setDefaultInstance: (id: number) =>
+    fetchApi<any>(`/instances/${id}/default`, { method: "POST" }),
+  testInstance: (id: number) =>
+    fetchApi<any>(`/instances/${id}/test`, { method: "POST" }),
+  getInstanceQrCode: (id: number) =>
+    fetchApi<any>(`/instances/${id}/qrcode`),
+
+  // Administração (somente administradores)
+  getAdminStats: () => fetchApi<any>("/admin/stats"),
+  listAdminUsers: (params?: { search?: string; status?: string; plan?: string; page?: number; page_size?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.plan) qs.set("plan", params.plan);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    const q = qs.toString();
+    return fetchApi<any>(`/admin/users${q ? `?${q}` : ""}`);
+  },
+  createAdminUser: (data: any) =>
+    fetchApi<any>("/admin/users", { method: "POST", body: JSON.stringify(data) }),
+  updateAdminUser: (id: number, data: any) =>
+    fetchApi<any>(`/admin/users/${id}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteAdminUser: (id: number) =>
+    fetchApi<any>(`/admin/users/${id}`, { method: "DELETE" }),
+  resetAdminUserPassword: (id: number, password?: string) =>
+    fetchApi<any>(`/admin/users/${id}/reset-password`, {
+      method: "POST",
+      body: JSON.stringify({ password: password || null }),
+    }),
+  toggleAdminUser: (id: number) =>
+    fetchApi<any>(`/admin/users/${id}/toggle`, { method: "POST" }),
+  setAdminInstanceLimit: (id: number, maxInstances: number) =>
+    fetchApi<any>(`/admin/users/${id}/instances-limit`, {
+      method: "PATCH",
+      body: JSON.stringify({ max_instances: maxInstances }),
+    }),
+  listAdminInstances: (params?: { search?: string; page?: number; page_size?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set("search", params.search);
+    if (params?.page) qs.set("page", String(params.page));
+    if (params?.page_size) qs.set("page_size", String(params.page_size));
+    const q = qs.toString();
+    return fetchApi<any>(`/admin/instances${q ? `?${q}` : ""}`);
+  },
 };

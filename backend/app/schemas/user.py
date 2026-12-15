@@ -6,6 +6,9 @@ class UserBase(BaseModel):
     email: EmailStr
     full_name: str
     is_active: bool = True
+    plan: str = "basico"
+    max_instances: int = 1
+    service_type: str = "trafego"
 
 class UserCreate(UserBase):
     password: str
@@ -17,6 +20,7 @@ class UserLogin(BaseModel):
 class UserResponse(UserBase):
     id: int
     is_superuser: bool
+    last_login_at: Optional[datetime] = None
     created_at: datetime
 
     class Config:
@@ -26,3 +30,6 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserResponse
+
+class ServiceTypeUpdate(BaseModel):
+    service_type: str

@@ -7,6 +7,7 @@ class Conversation(Base):
     __tablename__ = "conversations"
 
     id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     lead_id = Column(Integer, ForeignKey("leads.id"), unique=True, nullable=False, index=True)
     phone = Column(String(50), nullable=False, index=True)
     

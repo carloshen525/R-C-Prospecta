@@ -10,6 +10,7 @@ import {
   ShieldAlert,
   Save,
   Zap,
+  Sparkles,
   CheckCircle2,
   AlertCircle,
   Loader2
@@ -19,6 +20,8 @@ import { api } from "@/lib/api";
 export default function ConfiguracoesPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [serviceType, setServiceType] = useState<"trafego" | "sites">("trafego");
+  const [savingServiceType, setSavingServiceType] = useState(false);
   const [testingEvo, setTestingEvo] = useState(false);
   const [evoTestResult, setEvoTestResult] = useState<any>(null);
 
@@ -44,6 +47,9 @@ export default function ConfiguracoesPage() {
     setLoading(true);
     try {
       const data = await api.getSettings();
+      if (data?.service_type) {
+        setServiceType(data.service_type === "sites" ? "sites" : "trafego");
+      }
       if (data?.google_maps) {
         setGoogleConfigured(data.google_maps.is_configured);
       }
@@ -140,6 +146,19 @@ export default function ConfiguracoesPage() {
     }
   }
 
+  async function handleSaveServiceType(value: "trafego" | "sites") {
+    setServiceType(value);
+    setSavingServiceType(true);
+    try {
+      await api.updateServiceType(value);
+    } catch (err: any) {
+      alert(`Erro ao salvar tipo de serviço: ${err.message}`);
+      loadSettings();
+    } finally {
+      setSavingServiceType(false);
+    }
+  }
+
   return (
     <>
       <Header
@@ -158,6 +177,67 @@ export default function ConfiguracoesPage() {
       />
 
       <main className="p-8 space-y-8 flex-1 overflow-y-auto max-w-4xl text-xs">
+        {/* Tipo de serviço do Prospect AI */}
+        <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-emerald-600" />
+              <h2 className="text-sm font-semibold text-slate-900">Tipo de serviço (Prospect AI)</h2>
+            </div>
+            {savingServiceType && <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />}
+          </div>
+          <p className="text-slate-600">
+            Define a estratégia das mensagens geradas pela IA. Em <strong>Gestão de Tráfego</strong> o sistema analisa o
+            site da empresa (comportamento atual). Em <strong>Venda de Sites</strong> ele usa os dados públicos do Google
+            Maps, sem acessar o site.
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => handleSaveServiceType("trafego")}
+              className={`text-left p-4 rounded-xl border transition-colors ${
+                serviceType === "trafego"
+                  ? "border-emerald-500 bg-emerald-50/60"
+                  : "border-slate-200 hover:bg-slate-50"
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-semibold text-slate-900">Gestão de Tráfego</span>
+                <span
+                  className={`w-4 h-4 rounded-full border-2 ${
+                    serviceType === "trafego" ? "border-emerald-600 bg-emerald-600" : "border-slate-300"
+                  }`}
+                />
+              </div>
+              <p className="text-[11px] text-slate-600 mt-1">
+                Lê o site da empresa, entende o negócio e gera mensagem personalizada (comportamento atual).
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleSaveServiceType("sites")}
+              className={`text-left p-4 rounded-xl border transition-colors ${
+                serviceType === "sites"
+                  ? "border-emerald-500 bg-emerald-50/60"
+                  : "border-slate-200 hover:bg-slate-50"
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-semibold text-slate-900">Venda de Sites</span>
+                <span
+                  className={`w-4 h-4 rounded-full border-2 ${
+                    serviceType === "sites" ? "border-emerald-600 bg-emerald-600" : "border-slate-300"
+                  }`}
+                />
+              </div>
+              <p className="text-[11px] text-slate-600 mt-1">
+                Usa os dados do Google Maps (categoria, avaliações, endereço, horário) e oferece criação de site.
+              </p>
+            </button>
+          </div>
+        </div>
+
         {/* Bloco 0: Google Maps & Places API */}
         <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-slate-100">

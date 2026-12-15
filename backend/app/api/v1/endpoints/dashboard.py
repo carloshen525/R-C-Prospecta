@@ -35,7 +35,7 @@ def get_dashboard_data(db: Session = Depends(get_db)):
     total_interested = db.query(Lead).filter(Lead.status == "interessado").count()
     active_campaigns = db.query(Campaign).filter(Campaign.status == "ativa").count()
 
-    is_window_open, window_msg = is_within_sending_window()
+    is_window_open, window_msg = is_within_sending_window(db=db)
 
     indicators = DashboardIndicators(
         total_leads=total_leads,

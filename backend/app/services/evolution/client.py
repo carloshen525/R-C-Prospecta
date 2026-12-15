@@ -16,6 +16,22 @@ class EvolutionAPIClient:
         if db:
             from app.models.setting import Setting
             try:
+                # Prefere a instância padrão do tenant; se não houver, usa as configurações
+                try:
+                    from app.models.whatsapp_instance import WhatsAppInstance
+                    inst = db.query(WhatsAppInstance).order_by(
+                        WhatsAppInstance.is_default.desc(), WhatsAppInstance.id.asc()
+                    ).first()
+                    if inst:
+                        if inst.api_url and not base_url:
+                            base_url = inst.api_url
+                        if inst.api_key and not api_key:
+                            api_key = inst.api_key
+                        if inst.instance_name and not instance_name:
+                            instance_name = inst.instance_name
+                except Exception:
+                    pass
+
                 for s in db.query(Setting).all():
                     if s.key == "EVOLUTION_API_URL" and s.value and not base_url:
                         base_url = s.value.strip()

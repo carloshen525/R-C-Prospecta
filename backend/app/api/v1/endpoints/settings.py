@@ -3,7 +3,10 @@ from sqlalchemy.orm import Session
 from typing import Dict, Any
 from app.database import get_db
 from app.models.setting import Setting
+from app.models.user import User
+from app.api.v1.endpoints.auth import get_current_user
 from app.schemas.setting import SettingUpdate
+from app.schemas.user import ServiceTypeUpdate
 from app.config import settings
 
 router = APIRouter()
@@ -14,7 +17,7 @@ def mask_secret(value: str) -> str:
     return f"{value[:3]}••••{value[-4:]}"
 
 @router.get("")
-def get_all_settings(db: Session = Depends(get_db)):
+def get_all_settings(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     db_settings = {s.key: s.value for s in db.query(Setting).all()}
 
     evo_url = db_settings.get("EVOLUTION_API_URL", settings.EVOLUTION_API_URL or "")
@@ -27,6 +30,7 @@ def get_all_settings(db: Session = Depends(get_db)):
     google_key = db_settings.get("GOOGLE_MAPS_API_KEY", settings.GOOGLE_MAPS_API_KEY or "")
 
     return {
+        "service_type": current_user.service_type or "trafego",
         "google_maps": {
             "api_key_masked": mask_secret(google_key),
             "is_configured": bool(google_key)
@@ -98,3 +102,20 @@ def update_settings(payload: SettingUpdate, db: Session = Depends(get_db)):
 
     db.commit()
     return {"status": "success", "message": "Configurações salvas com sucesso"}
+
+@router.put("/service-type")
+def update_service_type(
+    payload: ServiceTypeUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    service_type = (payload.service_type or "").strip().lower()
+    if service_type not in ("trafego", "sites"):
+        raise HTTPException(status_code=400, detail="Tipo de serviço inválido. Use 'trafego' ou 'sites'.")
+    current_user.service_type = service_type
+    db.commit()
+    return {
+        "status": "success",
+        "service_type": service_type,
+        "message": "Tipo de serviço atualizado com sucesso",
+    }

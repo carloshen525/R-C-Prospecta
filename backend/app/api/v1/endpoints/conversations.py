@@ -83,7 +83,7 @@ def send_manual_reply(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversa não encontrada")
 
-    client = EvolutionAPIClient()
+    client = EvolutionAPIClient(db=db)
     evo_res = client.send_text_message(phone=conv.phone, text=reply_in.message_content)
 
     evo_id = (

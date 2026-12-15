@@ -26,6 +26,7 @@ from app.core.exceptions import (
     EvolutionAPIException
 )
 from app.core.logging import logger
+from app.core.tenant import get_current_tenant, tenant_scope
 
 # Evita que o motor automático e o disparo manual processem a fila ao mesmo tempo.
 _queue_cycle_lock = threading.Lock()
@@ -472,12 +473,41 @@ class CampaignExecutionEngine:
         finally:
             lc_db.close()
 
-    def dispatch_next_batch(self, max_messages: int = 5) -> List[Dict[str, Any]]:
+    def dispatch_next_batch(self, max_messages: int = 5, _tenant_loop: bool = True) -> List[Dict[str, Any]]:
         """
         Processa mensagens prontas para envio da fila.
         Dispara a sequência completa (3 mensagens) para cada lead elegível.
         Funciona 24/7 via Celery Beat, respeitando horários e dias configurados.
+
+        Sem tenant ativo (worker/cron), itera por todos os usuários ativos com
+        sessão e contexto isolados. Com tenant ativo (requisição/thread), processa
+        somente aquele tenant.
         """
+        if _tenant_loop and get_current_tenant() is None:
+            from app.models.user import User
+            try:
+                active_users = self.db.query(User).filter(User.is_active == True).all()
+            except Exception:
+                active_users = []
+            active_ids = [u.id for u in active_users]
+            if active_ids:
+                from app.database import SessionLocal
+                all_results: List[Dict[str, Any]] = []
+                for uid in active_ids:
+                    with tenant_scope(uid):
+                        t_db = SessionLocal()
+                        try:
+                            t_engine = CampaignExecutionEngine(db=t_db)
+                            all_results.extend(t_engine.dispatch_next_batch(
+                                max_messages=max_messages,
+                                _tenant_loop=False,
+                            ))
+                        except Exception as tenant_err:
+                            logger.warning(f"Erro no ciclo automático do tenant {uid}: {tenant_err}")
+                        finally:
+                            t_db.close()
+                return all_results
+
         self._touch_automation_heartbeat()
         # 0. Verifica se a automação está Pausada
         from app.models.setting import Setting
@@ -733,6 +763,7 @@ class CampaignExecutionEngine:
             conv = self.db.query(Conversation).filter(Conversation.lead_id == lead.id).first()
             if not conv:
                 conv = Conversation(
+                    user_id=lead.user_id,
                     lead_id=lead.id,
                     phone=lead.phone,
                     status="aberta",
