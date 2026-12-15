@@ -155,8 +155,7 @@ def test_instance(instance_id: int, db: Session = Depends(get_db), current_user:
 
 @router.get("/{instance_id}/qrcode")
 def get_instance_qrcode(instance_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    import httpx
-
+    """Cria a instância na Evolution (se necessário) e retorna o QR Code para conexão."""
     instance = db.query(WhatsAppInstance).filter(WhatsAppInstance.id == instance_id).first()
     if not instance:
         raise HTTPException(status_code=404, detail="Instância não encontrada")
@@ -164,17 +163,32 @@ def get_instance_qrcode(instance_id: int, db: Session = Depends(get_db), current
     base_url = (instance.api_url or defaults["url"] or "").strip().rstrip("/")
     api_key = (instance.api_key or defaults["key"] or "").strip()
     if not base_url or not api_key:
-        raise HTTPException(status_code=400, detail="Configure a URL e API Key da Evolution")
-    try:
-        with httpx.Client(timeout=15.0, verify=False) as client:
-            res = client.get(
-                f"{base_url}/instance/connect/{instance.instance_name}",
-                headers={"apikey": api_key},
-            )
-            if res.status_code != 200:
-                raise HTTPException(status_code=400, detail=f"Evolution retornou {res.status_code}")
-            return res.json()
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Falha ao obter QR Code: {e}")
+        raise HTTPException(status_code=400, detail="Configure a URL e API Key da Evolution nas Configurações antes de conectar.")
+
+    client = EvolutionAPIClient(base_url=base_url, api_key=api_key, instance_name=instance.instance_name)
+    success, kind, message, data = client.ensure_instance_and_get_qr()
+    if not success:
+        raise HTTPException(status_code=400, detail=message)
+
+    if kind == "connected":
+        instance.status = "conectado"
+        db.commit()
+        return {"connected": True, "message": message}
+
+    qr = data.get("qrcode") if isinstance(data.get("qrcode"), dict) else data
+    base64_img = qr.get("base64") or qr.get("qrimage") or data.get("base64")
+    pairing_code = qr.get("pairingCode") or data.get("pairingCode")
+    code = qr.get("code") or data.get("code")
+
+    instance.status = "aguardando_qr"
+    db.commit()
+
+    return {
+        "connected": False,
+        "message": message,
+        "base64": base64_img,
+        "pairingCode": pairing_code,
+        "code": code,
+        "instance": instance.instance_name,
+        "raw": data,
+    }

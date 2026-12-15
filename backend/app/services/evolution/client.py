@@ -95,6 +95,98 @@ class EvolutionAPIClient:
             logger.error(f"Erro ao verificar conexão Evolution API: {e}")
             return False, f"Falha de conexão com a Evolution API: {str(e)}", {}
 
+    def ensure_instance_and_get_qr(self) -> Tuple[bool, str, str, Dict[str, Any]]:
+        """
+        Garante que a instância existe na Evolution API e retorna o QR Code.
+        Retorno: (sucesso, tipo, mensagem, dados)
+        tipo: 'connected' (já conectada), 'qr' (QR disponível) ou 'error'.
+        """
+        if not self.base_url:
+            return False, "error", "URL do servidor Evolution API não informada. Configure nas Configurações.", {}
+        if not self.instance_name:
+            return False, "error", "Nome/identificador da instância não informado.", {}
+        if not self.api_key:
+            return False, "error", "API Key da Evolution não informada. Configure nas Configurações.", {}
+
+        base = self.base_url
+        headers = self._get_headers()
+        try:
+            with httpx.Client(timeout=20.0, verify=False) as client:
+                state_res = client.get(f"{base}/instance/connectionState/{self.instance_name}", headers=headers)
+                if state_res.status_code == 200:
+                    try:
+                        state_data = state_res.json()
+                    except Exception:
+                        state_data = {}
+                    state = str(
+                        (state_data.get("instance") or {}).get("state")
+                        or state_data.get("state")
+                        or ""
+                    ).lower()
+                    if state in ("open", "connected"):
+                        return True, "connected", "Instância já está conectada ao WhatsApp.", state_data
+
+                # Cria a instância se ainda não existir (404) ou se a checagem não confirmar existência
+                if state_res.status_code == 404:
+                    create_payload = {
+                        "instanceName": self.instance_name,
+                        "integration": "WHATSAPP-BAILEYS",
+                        "qrcode": True,
+                    }
+                    create_res = client.post(f"{base}/instance/create", headers=headers, json=create_payload)
+                    if create_res.status_code in (200, 201):
+                        try:
+                            create_data = create_res.json()
+                        except Exception:
+                            create_data = {}
+                        if self._has_qr_data(create_data):
+                            return True, "qr", "QR Code gerado com sucesso.", create_data
+                    elif create_res.status_code in (401, 403):
+                        return False, "error", "API Key inválida ou sem permissão para criar instância na Evolution.", {}
+                    # 409/400 (já existe) ou outros: segue tentando obter o QR via connect
+                elif state_res.status_code in (401, 403):
+                    return False, "error", "API Key inválida ou não autorizada pela Evolution API.", {}
+                elif state_res.status_code not in (200, 404):
+                    return False, "error", f"Evolution API retornou status {state_res.status_code}: {state_res.text[:150]}", {}
+
+                # Solicita o QR Code (connect) da instância
+                qr_res = client.get(f"{base}/instance/connect/{self.instance_name}", headers=headers)
+                if qr_res.status_code == 200:
+                    try:
+                        qr_data = qr_res.json()
+                    except Exception:
+                        qr_data = {"raw": qr_res.text}
+                    if self._has_qr_data(qr_data):
+                        return True, "qr", "QR Code gerado com sucesso.", qr_data
+                    # Algumas versões retornam 200 sem QR quando já conectada
+                    if str(qr_data.get("state", "")).lower() in ("open", "connected"):
+                        return True, "connected", "Instância já está conectada ao WhatsApp.", qr_data
+                    return True, "qr", "Resposta recebida da Evolution.", qr_data
+                if qr_res.status_code in (401, 403):
+                    return False, "error", "API Key inválida ou não autorizada pela Evolution API.", {}
+                return False, "error", f"Evolution API retornou status {qr_res.status_code} ao gerar QR: {qr_res.text[:150]}", {}
+        except httpx.ConnectError:
+            return False, "error", f"Não foi possível conectar ao servidor Evolution em {base}. Verifique a URL.", {}
+        except httpx.TimeoutException:
+            return False, "error", "Tempo limite esgotado ao comunicar com a Evolution API.", {}
+        except Exception as e:
+            logger.error(f"Erro ao preparar instância/QR na Evolution API: {e}")
+            return False, "error", f"Falha ao comunicar com a Evolution API: {e}", {}
+
+    @staticmethod
+    def _has_qr_data(data: Dict[str, Any]) -> bool:
+        if not isinstance(data, dict):
+            return False
+        qr = data.get("qrcode") if isinstance(data.get("qrcode"), dict) else data
+        return bool(
+            qr.get("base64")
+            or qr.get("qrimage")
+            or qr.get("code")
+            or qr.get("pairingCode")
+            or data.get("base64")
+            or data.get("pairingCode")
+        )
+
     def send_text_message(self, phone: str, text: str) -> Dict[str, Any]:
         """
         Envia mensagem de texto via WhatsApp usando Evolution API.

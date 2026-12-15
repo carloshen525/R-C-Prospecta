@@ -51,6 +51,24 @@ export default function InstanciasPage() {
     loadAll();
   }, []);
 
+  // Enquanto o QR Code está aberto, verifica se a instância conectou
+  useEffect(() => {
+    if (!qrData?.instance?.id || qrData?.connected) return;
+    const interval = setInterval(async () => {
+      try {
+        const updated = await api.testInstance(qrData.instance.id);
+        if (String(updated?.status).toLowerCase() === "conectado") {
+          setQrData(null);
+          setSuccess("Instância conectada ao WhatsApp com sucesso!");
+          await loadAll();
+        }
+      } catch {
+        // segue aguardando leitura do QR
+      }
+    }, 4000);
+    return () => clearInterval(interval);
+  }, [qrData]);
+
   const limit = user?.max_instances ?? 1;
   const atLimit = instances.length >= limit;
 
@@ -60,7 +78,7 @@ export default function InstanciasPage() {
     setError(null);
     setSuccess(null);
     try {
-      await api.createInstance({
+      const created = await api.createInstance({
         name: form.name.trim(),
         instance_name: form.instance_name.trim() || undefined,
         api_url: form.api_url.trim() || undefined,
@@ -70,6 +88,10 @@ export default function InstanciasPage() {
       setForm({ name: "", instance_name: "", api_url: "", api_key: "" });
       setShowForm(false);
       await loadAll();
+      // Abre automaticamente o QR Code da Evolution para conectar a nova instância
+      if (created?.id) {
+        await handleQr(created);
+      }
     } catch (err: any) {
       setError(err.message || "Erro ao criar instância");
     } finally {
@@ -116,11 +138,18 @@ export default function InstanciasPage() {
 
   async function handleQr(inst: any) {
     setBusyId(inst.id);
-    setQrData(null);
+    setError(null);
     try {
       const data = await api.getInstanceQrCode(inst.id);
+      if (data?.connected) {
+        setQrData(null);
+        setSuccess(data.message || "Instância já conectada ao WhatsApp.");
+        await loadAll();
+        return;
+      }
       setQrData({ ...data, instance: inst });
     } catch (err: any) {
+      setQrData(null);
       setError(err.message || "Erro ao obter QR Code");
     } finally {
       setBusyId(null);
@@ -329,8 +358,12 @@ export default function InstanciasPage() {
                     ? (qrData.base64 || qrData.qrcode?.base64)
                     : `data:image/png;base64,${qrData.base64 || qrData.qrcode?.base64}`}
                   alt="QR Code"
-                  className="w-64 h-64 mx-auto"
+                  className="w-64 h-64 mx-auto bg-white rounded-lg border border-slate-100"
                 />
+              ) : (qrData.code || qrData.qrcode?.code) ? (
+                <p className="text-sm text-center text-slate-700 break-all">
+                  Código do QR: <strong>{qrData.code || qrData.qrcode?.code}</strong>
+                </p>
               ) : qrData.pairingCode ? (
                 <p className="text-sm text-center text-slate-700">
                   Código de pareamento: <strong>{qrData.pairingCode}</strong>
@@ -341,8 +374,24 @@ export default function InstanciasPage() {
                 </pre>
               )}
               <p className="text-[11px] text-slate-500 mt-3 text-center">
-                Escaneie o QR Code no WhatsApp para conectar esta instância.
+                Abra o WhatsApp no celular → Dispositivos conectados → Conectar dispositivo e escaneie o QR Code.
+                A tela detecta a conexão automaticamente.
               </p>
+              <div className="flex justify-center mt-3">
+                <button
+                  type="button"
+                  onClick={() => handleQr(qrData.instance)}
+                  disabled={busyId === qrData.instance?.id}
+                  className="px-3 py-1.5 text-[11px] rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 flex items-center gap-1 disabled:opacity-50"
+                >
+                  {busyId === qrData.instance?.id ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  Atualizar QR Code
+                </button>
+              </div>
             </div>
           </div>
         )}
