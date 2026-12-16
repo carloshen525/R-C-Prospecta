@@ -117,9 +117,11 @@ class MessageGeneratorService:
         website_context = ""
         specialties_found = []
         if is_site_sales:
-            # VENDA DE SITES: não acessa o website; usa apenas os dados públicos do Google Maps
+            # VENDA DE SITES: não acessa o website; usa apenas os dados públicos do Google Maps.
+            # O prompt do lead contém SOMENTE dados de contexto — nenhuma instrução/CTA fixo,
+            # para que valha exclusivamente o prompt salvo pelo usuário.
             photos = lead.photos if isinstance(lead.photos, list) else []
-            prompt = f"""Gere uma sequência de 3 mensagens EXCLUSIVA, autêntica e altamente personalizada oferecendo CRIAÇÃO DE SITE PROFISSIONAL para este estabelecimento, usando SOMENTE os dados públicos do Google Maps abaixo:
+            prompt = f"""DADOS PÚBLICOS DO GOOGLE MAPS PARA PERSONALIZAÇÃO:
 Empresa: {lead.company_name}
 Categoria: {lead.category or lead.segment or campaign.segment or 'Empresa local'}
 Endereço: {lead.address or 'não informado'} - {lead.city or campaign.location or 'Brasil'}/{lead.state or ''}
@@ -130,11 +132,7 @@ Fotos públicas disponíveis: {len(photos)}
 Telefone: {lead.phone or 'não informado'}
 Site atual: {lead.website or 'não possui site'}
 
-DIRETRIZES OBRIGATÓRIAS:
-1. NÃO use frases genéricas prontas. Personalize com os dados reais acima.
-2. Na Mensagem 1: Apresente Carlos pelo nome de forma leve e natural, citando o nome da empresa e que a encontrou no Google Maps pesquisando empresas da cidade.
-3. Na Mensagem 2: Cite um ponto positivo real (categoria, avaliação, quantidade de avaliações ou descrição) e comente de forma leve sobre a importância de um site profissional para transformar quem pesquisa no Google em cliente.
-4. Na Mensagem 3: Apresente seu trabalho de criação de sites profissionais e feche com convite para uma conversa rápida de 10 a 15 minutos sem compromisso.
+Siga EXCLUSIVAMENTE as instruções do prompt do sistema. Os dados acima são apenas o contexto do estabelecimento.
 """
         else:
             # GESTÃO DE TRÁFEGO: comportamento original (analisa o site da empresa)
@@ -157,37 +155,57 @@ INFORMAÇÕES REAIS EXTRAÍDAS DO WEBSITE DA CLÍNICA:
 - Resumo institucional do site: {summary_desc[:300]}
 """
 
-            # 2. Monta o prompt do lead com diretrizes ativas de personalização
-            prompt = f"""Gere uma sequência de 3 mensagens EXCLUSIVA, autêntica e altamente personalizada para este estabelecimento:
+            # O prompt do lead contém SOMENTE dados de contexto — nenhuma instrução/CTA fixo,
+            # para que valha exclusivamente o prompt salvo pelo usuário.
+            prompt = f"""DADOS DO ESTABELECIMENTO PARA PERSONALIZAÇÃO:
 Empresa: {lead.company_name}
 Segmento: {lead.segment or campaign.segment or 'Clínica Odontológica'}
 Cidade: {lead.city or campaign.location or 'Brasil'}
 {website_context}
 
-DIRETRIZES DE PERSONALIZAÇÃO OBRIGATÓRIAS:
-1. NÃO use frases genéricas prontas. Cada clínica deve receber uma mensagem única e personalizada.
-2. Na Mensagem 1: Apresente Carlos pelo nome de forma leve e natural, citando o nome da clínica e um detalhe da cidade ou que estava conhecendo o trabalho deles.
-3. Na Mensagem 2: Conecte a dificuldade comercial DIRETAMENTE aos tratamentos em destaque da clínica (ex: {', '.join(specialties_found[:3]) if specialties_found else 'pacientes particulares para tratamentos odontológicos'}), perguntando de forma curiosa e humilde como está a captação de pacientes para essas áreas específicas.
-4. Na Mensagem 3: Apresente a atuação com anúncios no Facebook/Instagram como uma forma prática de atrair mais pessoas da cidade interessadas exatamente nessas especialidades, fechando com convite para conversa rápida de 10 a 15 minutos sem compromisso.
+Siga EXCLUSIVAMENTE as instruções do prompt do sistema. Os dados acima são apenas o contexto do estabelecimento.
 """
 
-        # 3. Executa a IA com fallback automático usando o prompt mestre da automação
+        # 3. Carrega SEMPRE o prompt mais recente direto do banco (populate_existing evita
+        # reutilizar valor em cache na sessão/identity map). Sem cache entre gerações.
         from app.models.setting import Setting
         saved_prompt = None
         saved_provider = None
         try:
-            for s in self.db.query(Setting).all():
-                if s.key == "AUTOMATION_PROMPT" and s.value:
-                    saved_prompt = s.value.strip()
-                elif s.key == "DEFAULT_AI_PROVIDER" and s.value:
-                    saved_provider = s.value.strip()
-        except Exception:
-            pass
+            prompt_setting = (
+                self.db.query(Setting)
+                .filter(Setting.key == "AUTOMATION_PROMPT")
+                .populate_existing()
+                .order_by(Setting.id.desc())
+                .first()
+            )
+            if prompt_setting and prompt_setting.value and prompt_setting.value.strip():
+                saved_prompt = prompt_setting.value.strip()
 
-        if is_site_sales:
-            system_prompt_to_use = SITE_SALES_SYSTEM_PROMPT
+            provider_setting = (
+                self.db.query(Setting)
+                .filter(Setting.key == "DEFAULT_AI_PROVIDER")
+                .populate_existing()
+                .first()
+            )
+            if provider_setting and provider_setting.value:
+                saved_provider = provider_setting.value.strip()
+        except Exception as prompt_err:
+            logger.warning(f"Falha ao carregar prompt do banco: {prompt_err}")
+
+        factory_default = SITE_SALES_SYSTEM_PROMPT if is_site_sales else SYSTEM_PROMPT
+        # Se o usuário salvou um prompt, ele é a única fonte de verdade.
+        # Exceção: no modo Venda de Sites, um valor igual ao prompt padrão de tráfego
+        # (ex.: resquício de reset antigo) não deve sobrescrever o padrão de sites.
+        if saved_prompt and not (is_site_sales and saved_prompt == SYSTEM_PROMPT.strip()):
+            system_prompt_to_use = saved_prompt
         else:
-            system_prompt_to_use = saved_prompt or SYSTEM_PROMPT
+            system_prompt_to_use = factory_default
+
+        logger.info(
+            f"[PROMPT] Lead {lead.id}: usando prompt={'salvo' if system_prompt_to_use == saved_prompt and saved_prompt else 'padrão'} "
+            f"({len(system_prompt_to_use)} chars, modo={'sites' if is_site_sales else 'trafego'})"
+        )
         preferred_provider = saved_provider or (campaign.ai_provider if campaign else None) or "groq"
         ai_output, provider_used, model_used = self.ai_service.generate_sequence_with_fallback(
             prompt=prompt,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Header } from "@/components/layout/Header";
 import {
   Zap,
@@ -49,6 +49,8 @@ export default function AutomacaoPage() {
   const [prompt, setPrompt] = useState<string>("");
   const [savingPrompt, setSavingPrompt] = useState<boolean>(false);
   const [resettingPrompt, setResettingPrompt] = useState<boolean>(false);
+  // Evita que o polling (10s) sobrescreva o prompt enquanto o usuário está editando
+  const promptDirtyRef = useRef(false);
 
   // Simulation states
   const [simCompany, setSimCompany] = useState<string>("Carvalho Odontologia");
@@ -112,7 +114,7 @@ export default function AutomacaoPage() {
         );
         setLastCycle(statusRes.last_cycle || null);
       }
-      if (promptRes) {
+      if (promptRes && !promptDirtyRef.current) {
         setPrompt(promptRes.prompt);
       }
       if (settingsRes) {
@@ -154,7 +156,11 @@ export default function AutomacaoPage() {
   async function handleSavePrompt() {
     setSavingPrompt(true);
     try {
-      await api.updateAutomationPrompt(prompt);
+      const saved = await api.updateAutomationPrompt(prompt);
+      promptDirtyRef.current = false;
+      if (saved?.prompt) {
+        setPrompt(saved.prompt);
+      }
       alert("Prompt da IA atualizado e salvo com sucesso!");
     } catch (err: any) {
       alert(`Erro ao salvar prompt: ${err.message}`);
@@ -168,6 +174,7 @@ export default function AutomacaoPage() {
     setResettingPrompt(true);
     try {
       const res = await api.resetAutomationPrompt();
+      promptDirtyRef.current = false;
       setPrompt(res.prompt);
       alert(res.message);
     } catch (err: any) {
@@ -191,7 +198,6 @@ export default function AutomacaoPage() {
         contact_name: simContact || undefined,
         city: simCity || undefined,
         notes: simNotes || undefined,
-        custom_prompt: prompt || undefined,
       });
       setSimulationResult(res);
     } catch (err: any) {
@@ -747,7 +753,10 @@ export default function AutomacaoPage() {
             <textarea
               rows={16}
               value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
+              onChange={(e) => {
+                promptDirtyRef.current = true;
+                setPrompt(e.target.value);
+              }}
               className="w-full p-4 border border-slate-200 rounded-xl text-xs font-mono text-slate-900 bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 leading-relaxed"
               placeholder="Digite as instruções e regras para a IA redigir as mensagens..."
             />

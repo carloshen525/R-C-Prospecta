@@ -31,7 +31,9 @@ export async function fetchApi<T>(endpoint: string, options: RequestInit = {}): 
     }
   }
 
+  const method = (options.method || "GET").toUpperCase();
   const response = await fetch(url, {
+    cache: method === "GET" ? "no-store" : undefined,
     ...options,
     headers,
   });

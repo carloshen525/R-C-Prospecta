@@ -22,7 +22,9 @@ from app.core.scheduler_rules import is_within_sending_window, get_now_in_brazil
 from app.services.ai_providers.ai_service import AIService
 from app.services.website_analysis.analyzer import WebsiteAnalysisService
 from app.services.campaigns.engine import CampaignExecutionEngine
-from app.services.message_generator.generator import SYSTEM_PROMPT as DEFAULT_PROMPT
+from app.services.message_generator.generator import SYSTEM_PROMPT as DEFAULT_PROMPT, SITE_SALES_SYSTEM_PROMPT
+from app.models.user import User
+from app.api.v1.endpoints.auth import get_current_user
 from app.core.logging import logger
 
 router = APIRouter()
@@ -59,8 +61,13 @@ class AutomationSettingsUpdate(BaseModel):
 # --- Helper Functions ---
 
 def get_setting_val(db: Session, key: str, default: Any = None) -> Any:
-    s = db.query(Setting).filter(Setting.key == key).first()
+    # populate_existing garante leitura sempre atualizada do banco (sem cache da sessão)
+    s = db.query(Setting).filter(Setting.key == key).populate_existing().order_by(Setting.id.desc()).first()
     return s.value if s and s.value is not None else default
+
+def _default_prompt_for_user(user: Optional[User]) -> str:
+    service_type = ((user.service_type if user else "trafego") or "trafego").lower()
+    return SITE_SALES_SYSTEM_PROMPT if service_type == "sites" else DEFAULT_PROMPT
 
 def set_setting_val(db: Session, key: str, value: Any, category: str = "automation"):
     s = db.query(Setting).filter(Setting.key == key).first()
@@ -182,29 +189,46 @@ def toggle_automation_status(payload: StatusToggleRequest, db: Session = Depends
     return {"status": "success", "automation_status": new_status}
 
 @router.get("/prompt")
-def get_automation_prompt(db: Session = Depends(get_db)):
-    """Retorna o prompt atual da IA e o prompt padrão de fábrica"""
-    saved = get_setting_val(db, "AUTOMATION_PROMPT", "")
+def get_automation_prompt(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Retorna o prompt atual da IA e o prompt padrão de fábrica (conforme tipo de serviço)"""
+    default_prompt = _default_prompt_for_user(current_user)
+    saved = get_setting_val(db, "AUTOMATION_PROMPT", None)
+    saved = saved.strip() if isinstance(saved, str) and saved.strip() else None
+
+    is_sites = ((current_user.service_type or "trafego").lower() == "sites")
+    # Resquício do prompt padrão de tráfego salvo por reset antigo não vale no modo Venda de Sites
+    if is_sites and saved == DEFAULT_PROMPT.strip():
+        saved = None
+
     return {
-        "prompt": saved if saved else DEFAULT_PROMPT,
-        "default_prompt": DEFAULT_PROMPT,
-        "is_customized": bool(saved and saved != DEFAULT_PROMPT)
+        "prompt": saved if saved else default_prompt,
+        "default_prompt": default_prompt,
+        "is_customized": bool(saved and saved != default_prompt)
     }
 
 @router.put("/prompt")
-def update_automation_prompt(payload: PromptUpdateRequest, db: Session = Depends(get_db)):
+def update_automation_prompt(
+    payload: PromptUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Atualiza o prompt mestre da IA utilizado pela automação"""
     if not payload.prompt.strip():
         raise HTTPException(status_code=400, detail="O prompt não pode ser vazio")
-    
+
     set_setting_val(db, "AUTOMATION_PROMPT", payload.prompt.strip())
-    return {"status": "success", "message": "Prompt da IA salvo com sucesso!"}
+    return {
+        "status": "success",
+        "message": "Prompt da IA salvo com sucesso!",
+        "prompt": payload.prompt.strip(),
+    }
 
 @router.post("/prompt/reset")
-def reset_automation_prompt(db: Session = Depends(get_db)):
-    """Restaura o prompt padrão de fábrica"""
-    set_setting_val(db, "AUTOMATION_PROMPT", DEFAULT_PROMPT)
-    return {"status": "success", "message": "Prompt restaurado para o padrão de fábrica!", "prompt": DEFAULT_PROMPT}
+def reset_automation_prompt(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Restaura o prompt padrão de fábrica (conforme tipo de serviço do usuário)"""
+    default_prompt = _default_prompt_for_user(current_user)
+    set_setting_val(db, "AUTOMATION_PROMPT", default_prompt)
+    return {"status": "success", "message": "Prompt restaurado para o padrão de fábrica!", "prompt": default_prompt}
 
 @router.post("/simulate")
 def simulate_message(payload: SimulateRequest, db: Session = Depends(get_db)):
@@ -249,12 +273,18 @@ def simulate_message(payload: SimulateRequest, db: Session = Depends(get_db)):
         else:
             extracted_info["resumo_site"] = f"Não foi possível acessar ({website_analysis.get('reason', 'falha')}). Usando informações básicas."
 
-    # Prepara o prompt do sistema
+    # Prepara o prompt do sistema: usa SEMPRE o prompt atual salvo (ou o que está no editor),
+    # nunca um prompt fixo antigo. Fonte única de verdade = AUTOMATION_PROMPT.
+    saved_prompt = get_setting_val(db, "AUTOMATION_PROMPT", None)
+    saved_prompt = saved_prompt.strip() if isinstance(saved_prompt, str) and saved_prompt.strip() else None
+    if is_site_sales and saved_prompt == DEFAULT_PROMPT.strip():
+        saved_prompt = None
+    default_prompt = SITE_SALES_SYSTEM_PROMPT if is_site_sales else DEFAULT_PROMPT
     if is_site_sales:
-        prompt_to_use = SITE_SALES_SYSTEM_PROMPT
         extracted_info["resumo_site"] = "Modo Venda de Sites: usando dados públicos do Google Maps (sem acessar o site)."
-    else:
-        prompt_to_use = payload.custom_prompt or get_setting_val(db, "AUTOMATION_PROMPT", DEFAULT_PROMPT)
+
+    # Fonte única de verdade: prompt salvo no banco (sem usar estado/cópia do frontend)
+    prompt_to_use = saved_prompt or default_prompt
     
     # Monta contexto do lead para a IA
     lead_prompt = f"""DADOS DO ESTABELECIMENTO PARA PROSPECÇÃO:
