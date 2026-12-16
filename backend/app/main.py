@@ -40,20 +40,65 @@ async def lifespan(app: FastAPI):
         logger.debug(f"Verificação de colunas extraction_jobs: {col_err}")
 
     # Popula usuário admin padrão e fontes iniciais caso o banco esteja novo
+    MAIN_ADMIN_EMAIL = "caliocarloshenrique3@gmail.com"
+    MAIN_ADMIN_PASSWORD = "12277891"
+    LEGACY_ADMIN_EMAIL = "admin@prospectai.com"
+
     db = SessionLocal()
     try:
-        user_count = db.query(User).count()
-        if user_count == 0:
+        new_admin = db.query(User).filter(User.email == MAIN_ADMIN_EMAIL).first()
+        legacy_admin = db.query(User).filter(User.email == LEGACY_ADMIN_EMAIL).first()
+
+        if legacy_admin and not new_admin:
+            # Atualiza o login do usuário principal mantendo o mesmo ID (preserva os dados legados)
+            legacy_admin.email = MAIN_ADMIN_EMAIL
+            legacy_admin.hashed_password = get_password_hash(MAIN_ADMIN_PASSWORD)
+            legacy_admin.is_superuser = True
+            legacy_admin.is_active = True
+            db.commit()
+            logger.info(f"Login principal atualizado para {MAIN_ADMIN_EMAIL} (dados legados preservados).")
+        elif legacy_admin and new_admin and legacy_admin.id != new_admin.id:
+            new_admin.is_superuser = True
+            new_admin.is_active = True
+            db.commit()
+            logger.warning(f"Login principal {MAIN_ADMIN_EMAIL} já existia; usuário legado mantido separado.")
+        elif new_admin:
+            if not new_admin.is_superuser or not new_admin.is_active:
+                new_admin.is_superuser = True
+                new_admin.is_active = True
+                db.commit()
+            logger.info(f"Login principal {MAIN_ADMIN_EMAIL} já configurado.")
+        elif db.query(User).count() == 0:
             default_admin = User(
-                email="admin@prospectai.com",
-                hashed_password=get_password_hash("admin123"),
+                email=MAIN_ADMIN_EMAIL,
+                hashed_password=get_password_hash(MAIN_ADMIN_PASSWORD),
                 full_name="Carlos Administrador",
                 is_active=True,
                 is_superuser=True
             )
             db.add(default_admin)
             db.commit()
-            logger.info("Usuário inicial criado: admin@prospectai.com / admin123")
+            logger.info(f"Usuário inicial criado: {MAIN_ADMIN_EMAIL}")
+        else:
+            # Existem usuários, mas nenhum dos logins conhecidos: atualiza o primeiro superusuário
+            first_super = db.query(User).filter(User.is_superuser == True).order_by(User.id.asc()).first()
+            if first_super:
+                first_super.email = MAIN_ADMIN_EMAIL
+                first_super.hashed_password = get_password_hash(MAIN_ADMIN_PASSWORD)
+                first_super.is_active = True
+                db.commit()
+                logger.info(f"Login do superusuário atualizado para {MAIN_ADMIN_EMAIL}.")
+            else:
+                default_admin = User(
+                    email=MAIN_ADMIN_EMAIL,
+                    hashed_password=get_password_hash(MAIN_ADMIN_PASSWORD),
+                    full_name="Carlos Administrador",
+                    is_active=True,
+                    is_superuser=True
+                )
+                db.add(default_admin)
+                db.commit()
+                logger.info(f"Usuário administrador criado: {MAIN_ADMIN_EMAIL}")
 
         # Garante fontes padrão
         if db.query(LeadSource).count() == 0:
